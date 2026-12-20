@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/proto-tap/sql-tap/proxy"
 	pgproxy "github.com/proto-tap/sql-tap/proxy/postgres"
 )
 
@@ -119,6 +120,76 @@ func TestParameterDescriptionFlow(t *testing.T) {
 			t.Errorf("arg = %q, want RFC3339 parseable string", args[0])
 		}
 	})
+}
+
+func TestDetectTx(t *testing.T) {
+	t.Parallel()
+
+	const openTx = "open-tx"
+
+	// Postgres accepts two spellings for each transaction boundary. All of them
+	// have to open or close a group, or the timeline groups the wrong statements.
+	tests := []struct {
+		name       string
+		open       bool // a transaction is already open when query runs
+		query      string
+		wantOp     proxy.Op
+		wantOpen   bool // a transaction is open after query
+		wantSameTx bool // result TxID is the transaction that was already open
+	}{
+		{name: "END commits", open: true, query: "END", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "END WORK commits", open: true, query: "END WORK", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "END TRANSACTION commits", open: true, query: "END TRANSACTION", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "END with semicolon", open: true, query: "END;", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "END WORK with semicolon", open: true, query: "END WORK;", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "END TRANSACTION with semicolon", open: true, query: "END TRANSACTION;", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "lowercase end", open: true, query: "end", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "mixed case end transaction", open: true, query: "End Transaction;", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "START TRANSACTION opens", query: "START TRANSACTION", wantOp: proxy.OpBegin, wantOpen: true},
+		{name: "START TRANSACTION with isolation level opens", query: "START TRANSACTION ISOLATION LEVEL SERIALIZABLE", wantOp: proxy.OpBegin, wantOpen: true},
+		{name: "ABORT rolls back", open: true, query: "ABORT", wantOp: proxy.OpRollback, wantSameTx: true},
+		{name: "lowercase abort with semicolon", open: true, query: "abort;", wantOp: proxy.OpRollback, wantSameTx: true},
+		{name: "ROLLBACK rolls back", open: true, query: "ROLLBACK", wantOp: proxy.OpRollback, wantSameTx: true},
+		{name: "ROLLBACK TO SAVEPOINT keeps the transaction open", open: true, query: "ROLLBACK TO SAVEPOINT sp1", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		{name: "ROLLBACK TO keeps the transaction open", open: true, query: "ROLLBACK TO sp1", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		{name: "lowercase rollback to savepoint keeps the transaction open", open: true, query: "rollback to savepoint sp1;", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		{name: "COMMIT with no open transaction", query: "COMMIT", wantOp: proxy.OpCommit},
+		{name: "end inside a statement is not a boundary", open: true, query: "SELECT 'the end'", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		{name: "identifier starting with end is not a boundary", open: true, query: "SELECT * FROM end_points", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tc := pgproxy.NewTestConn()
+			if tt.open {
+				tc.SetActiveTx(openTx)
+			}
+
+			txID, op, active := tc.DetectTx(tt.query, proxy.OpQuery)
+
+			if op != tt.wantOp {
+				t.Errorf("op = %v, want %v", op, tt.wantOp)
+			}
+			if tt.wantOpen {
+				if active == "" {
+					t.Error("activeTxID is empty, want an open transaction")
+				}
+				if txID != active {
+					t.Errorf("txID = %q, want the open transaction %q", txID, active)
+				}
+			} else if active != "" {
+				t.Errorf("activeTxID = %q, want empty", active)
+			}
+			if tt.wantSameTx && txID != openTx {
+				t.Errorf("txID = %q, want the open transaction %q", txID, openTx)
+			}
+			if !tt.wantSameTx && !tt.wantOpen && txID != "" {
+				t.Errorf("txID = %q, want empty", txID)
+			}
+		})
+	}
 }
 
 func TestDecodeBinaryParam(t *testing.T) {
