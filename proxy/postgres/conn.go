@@ -514,19 +514,38 @@ type txDetectResult struct {
 func (c *conn) detectTx(query string, defaultOp proxy.Op) txDetectResult {
 	upper := strings.ToUpper(strings.TrimSpace(query))
 	switch {
-	case strings.HasPrefix(upper, "BEGIN"):
+	case strings.HasPrefix(upper, "BEGIN"), strings.HasPrefix(upper, "START TRANSACTION"):
 		c.activeTxID = uuid.New().String()
 		return txDetectResult{txID: c.activeTxID, op: proxy.OpBegin}
 	case strings.HasPrefix(upper, "COMMIT"):
 		prev := c.activeTxID
 		c.activeTxID = ""
 		return txDetectResult{txID: prev, op: proxy.OpCommit}
-	case strings.HasPrefix(upper, "ROLLBACK"):
+	case isEndStatement(upper):
+		prev := c.activeTxID
+		c.activeTxID = ""
+		return txDetectResult{txID: prev, op: proxy.OpCommit}
+	case strings.HasPrefix(upper, "ROLLBACK TO"):
+		// ROLLBACK TO [SAVEPOINT] undoes work inside the transaction; the
+		// transaction itself stays open.
+		return txDetectResult{txID: c.activeTxID, op: defaultOp}
+	case strings.HasPrefix(upper, "ROLLBACK"), strings.HasPrefix(upper, "ABORT"):
 		prev := c.activeTxID
 		c.activeTxID = ""
 		return txDetectResult{txID: prev, op: proxy.OpRollback}
 	}
 	return txDetectResult{txID: c.activeTxID, op: defaultOp}
+}
+
+// isEndStatement reports whether upper is the END form of COMMIT: END, END WORK
+// or END TRANSACTION, optionally followed by a semicolon. It matches the whole
+// statement rather than a prefix.
+func isEndStatement(upper string) bool {
+	switch strings.TrimSpace(strings.TrimSuffix(upper, ";")) {
+	case "END", "END WORK", "END TRANSACTION":
+		return true
+	}
+	return false
 }
 
 func (c *conn) emitEvent(ev proxy.Event) {
