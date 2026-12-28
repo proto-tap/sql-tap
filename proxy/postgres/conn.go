@@ -525,9 +525,9 @@ func (c *conn) detectTx(query string, defaultOp proxy.Op) txDetectResult {
 		prev := c.activeTxID
 		c.activeTxID = ""
 		return txDetectResult{txID: prev, op: proxy.OpCommit}
-	case strings.HasPrefix(upper, "ROLLBACK TO"):
-		// ROLLBACK TO [SAVEPOINT] undoes work inside the transaction; the
-		// transaction itself stays open.
+	case isRollbackToSavepoint(upper):
+		// ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] undoes work inside the
+		// transaction; the transaction itself stays open.
 		return txDetectResult{txID: c.activeTxID, op: defaultOp}
 	case strings.HasPrefix(upper, "ROLLBACK"), strings.HasPrefix(upper, "ABORT"):
 		prev := c.activeTxID
@@ -535,6 +535,32 @@ func (c *conn) detectTx(query string, defaultOp proxy.Op) txDetectResult {
 		return txDetectResult{txID: prev, op: proxy.OpRollback}
 	}
 	return txDetectResult{txID: c.activeTxID, op: defaultOp}
+}
+
+// isRollbackToSavepoint reports whether upper is ROLLBACK [WORK | TRANSACTION] TO,
+// the statement that undoes work inside a transaction without ending it.
+//
+// Only ROLLBACK has this form. PostgreSQL's grammar (gram.y, TransactionStmt) has
+// `ROLLBACK opt_transaction TO [SAVEPOINT] name` and `ABORT_P opt_transaction`, with
+// no ABORT ... TO production at all, so `ABORT TO SAVEPOINT x` is a syntax error and
+// is left to the generic ABORT branch below rather than treated as a savepoint
+// rollback. Do not add ABORT here: it would keep a transaction open for a statement
+// the server rejects.
+//
+// The words are split rather than prefix-matched so a newline or a tab between them
+// does not defeat it, and a trailing semicolon is dropped first so `ROLLBACK TO;`
+// and `ROLLBACK TO` - both invalid, neither worth distinguishing - are classified
+// the same way instead of landing on opposite sides.
+func isRollbackToSavepoint(upper string) bool {
+	words := strings.Fields(strings.TrimSuffix(strings.TrimSpace(upper), ";"))
+	if len(words) < 2 || words[0] != "ROLLBACK" {
+		return false
+	}
+	next := 1
+	if words[next] == "WORK" || words[next] == "TRANSACTION" {
+		next++
+	}
+	return next < len(words) && words[next] == "TO"
 }
 
 // isEndStatement reports whether upper is the END form of COMMIT: END, END WORK
