@@ -153,6 +153,27 @@ func TestDetectTx(t *testing.T) {
 		{name: "ROLLBACK TO SAVEPOINT keeps the transaction open", open: true, query: "ROLLBACK TO SAVEPOINT sp1", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
 		{name: "ROLLBACK TO keeps the transaction open", open: true, query: "ROLLBACK TO sp1", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
 		{name: "lowercase rollback to savepoint keeps the transaction open", open: true, query: "rollback to savepoint sp1;", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		{name: "ROLLBACK WORK TO SAVEPOINT keeps the transaction open", open: true, query: "ROLLBACK WORK TO SAVEPOINT sp1", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		{name: "ROLLBACK TRANSACTION TO SAVEPOINT keeps the transaction open", open: true, query: "ROLLBACK TRANSACTION TO SAVEPOINT sp1", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		{name: "lowercase rollback work to keeps the transaction open", open: true, query: "rollback work to sp1", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		{name: "ROLLBACK WORK rolls back", open: true, query: "ROLLBACK WORK", wantOp: proxy.OpRollback, wantSameTx: true},
+		{name: "ABORT TRANSACTION rolls back", open: true, query: "ABORT TRANSACTION;", wantOp: proxy.OpRollback, wantSameTx: true},
+		// gram.y gives ABORT only `ABORT_P opt_transaction`; there is no ABORT ... TO
+		// production, so these are syntax errors and fall to the generic ABORT branch.
+		// They are pinned as full rollbacks so nobody "restores" the savepoint form.
+		{name: "ABORT TO SAVEPOINT is not a savepoint rollback", open: true, query: "ABORT TO SAVEPOINT sp1", wantOp: proxy.OpRollback, wantSameTx: true},
+		{name: "ABORT WORK TO is not a savepoint rollback", open: true, query: "ABORT WORK TO sp1", wantOp: proxy.OpRollback, wantSameTx: true},
+		{name: "ABORT TRANSACTION TO is not a savepoint rollback", open: true, query: "ABORT TRANSACTION TO sp1;", wantOp: proxy.OpRollback, wantSameTx: true},
+		{name: "ROLLBACK PREPARED is a full rollback", open: true, query: "ROLLBACK PREPARED 'gid'", wantOp: proxy.OpRollback, wantSameTx: true},
+		// Invalid: PostgreSQL requires a savepoint name after TO. The statement is invalid,
+		// and keeping the transaction open is the closer of the two available answers.
+		{name: "ROLLBACK TO with no savepoint name", open: true, query: "ROLLBACK TO", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		// Invalid for the same reason; pinned so it agrees with the form above instead of
+		// landing on the opposite side of the semicolon.
+		{name: "ROLLBACK TO with no savepoint name and a semicolon agrees", open: true, query: "ROLLBACK TO;", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
+		// Invalid: the statement is invalid, and keeping the transaction open is the closer
+		// of the two available answers.
+		{name: "ROLLBACK WORK TO with no savepoint name", open: true, query: "ROLLBACK WORK TO", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
 		{name: "COMMIT with no open transaction", query: "COMMIT", wantOp: proxy.OpCommit},
 		{name: "end inside a statement is not a boundary", open: true, query: "SELECT 'the end'", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
 		{name: "identifier starting with end is not a boundary", open: true, query: "SELECT * FROM end_points", wantOp: proxy.OpQuery, wantOpen: true, wantSameTx: true},
