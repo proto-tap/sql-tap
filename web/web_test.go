@@ -283,3 +283,50 @@ func TestHostCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestForbidsFraming(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		method      string
+		url         string
+		contentType string
+		want        int
+	}{
+		{"index", http.MethodGet, "http://localhost/", "", http.StatusOK},
+		{"script", http.MethodGet, "http://localhost/app.js", "", http.StatusOK},
+		{"redirect", http.MethodGet, "http://localhost/index.html", "", http.StatusMovedPermanently},
+		{"not found", http.MethodGet, "http://localhost/missing", "", http.StatusNotFound},
+		{"method not allowed", http.MethodPost, "http://localhost/", "", http.StatusMethodNotAllowed},
+		{"events", http.MethodGet, "http://localhost/api/events", "", http.StatusOK},
+		{"explain", http.MethodPost, "http://localhost/api/explain", "application/json", http.StatusServiceUnavailable},
+		{"plain text", http.MethodPost, "http://localhost/api/explain", "text/plain", http.StatusUnsupportedMediaType},
+		{"rejected host", http.MethodGet, "http://evil.example/", "", http.StatusForbidden},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// A canceled context makes the event stream return after its headers.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			req := httptest.NewRequestWithContext(ctx, tt.method, tt.url, strings.NewReader("{}"))
+			req.Header.Set("Content-Type", tt.contentType)
+			rec := httptest.NewRecorder()
+			web.New(broker.New(8), nil).Handler().ServeHTTP(rec, req)
+
+			if rec.Code != tt.want {
+				t.Fatalf("got status %d, want %d", rec.Code, tt.want)
+			}
+			if got, want := rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'"; got != want {
+				t.Errorf("got Content-Security-Policy %q, want %q", got, want)
+			}
+			if got, want := rec.Header().Get("X-Frame-Options"), "DENY"; got != want {
+				t.Errorf("got X-Frame-Options %q, want %q", got, want)
+			}
+		})
+	}
+}

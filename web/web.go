@@ -45,7 +45,7 @@ func New(b *broker.Broker, explainClient *explain.Client) *Server {
 	mux.Handle("POST /api/explain", requireSameOriginJSON(http.HandlerFunc(s.handleExplain)))
 
 	s.httpServer = &http.Server{
-		Handler:           requireLocalHost(mux),
+		Handler:           forbidFraming(requireLocalHost(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	return s
@@ -70,6 +70,14 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // Handler returns the HTTP handler for testing.
 func (s *Server) Handler() http.Handler {
 	return s.httpServer.Handler
+}
+
+func forbidFraming(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		w.Header().Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // requireLocalHost blocks DNS rebinding, which needs a DNS name the attacker
