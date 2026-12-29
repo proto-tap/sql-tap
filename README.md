@@ -224,26 +224,22 @@ Flags:
 
 ### CI mode
 
-Run `sql-tap -ci` to detect N+1 and slow queries in your test suite. It connects to a running sql-tapd (see [Quick start](#quick-start) for setup), collects events, and exits with code 1 if any problems are found.
+Run your test suite under `sql-tap run` to fail the job when it causes N+1 or slow queries. It connects to a running sql-tapd (see [Quick start](#quick-start) for setup).
 
 ```bash
-# Start sql-tap in CI mode (background)
-sql-tap -ci localhost:9091 &
-CI_PID=$!
-
-# Run your tests through the proxy
-DATABASE_URL="postgres://user:pass@localhost:5433/db?sslmode=disable" go test ./...
-
-# Stop sql-tap — prints report and exits 0 (clean) or 1 (problems found)
-kill "$CI_PID" 2>/dev/null || true
-wait "$CI_PID" 2>/dev/null || true
+# Run your tests through the proxy; the step fails if the tests fail or problems are found
+DATABASE_URL="postgres://user:pass@localhost:5433/db?sslmode=disable" \
+  sql-tap run localhost:9091 -- go test -count=1 ./...
 ```
+
+`-count=1` keeps `go test` from reusing cached results, which would send no queries.
 
 Example output:
 
 ```
 sql-tap CI Report
 =================
+Command:  go test -count=1 ./...
 Captured: 142 queries
 
 Problems found:
@@ -253,7 +249,34 @@ Problems found:
 Exit: 1 (2 problems found)
 ```
 
-Add `-format=json` to print the report as JSON, or `-out=report.json` to also write it to a file. If no statements are captured, a warning is printed to stderr; check that your application connects through the proxy port, not the database port. A warning is also printed when sql-tapd dropped events because sql-tap did not keep up (the JSON `dropped_events` field); the exit code is unchanged in both cases.
+If the tests fail, `run` exits with their exit code. Otherwise it exits with `0` when no problems are found, `1` when N+1 or slow queries are found, and `2` when the measurement cannot be trusted, for example because no statements were captured. See [Measuring a command](#measuring-a-command) for the flags and the full list of exit codes.
+
+#### Collecting in the background
+
+When the traffic does not come from a single command, `sql-tap -ci` collects events until it receives SIGTERM or SIGINT. Keep both exit codes, so that neither a test failure nor a detected problem is lost:
+
+```bash
+# Start sql-tap in CI mode (background)
+sql-tap -ci localhost:9091 &
+CI_PID=$!
+
+# Run your tests through the proxy
+TEST_STATUS=0
+DATABASE_URL="postgres://user:pass@localhost:5433/db?sslmode=disable" go test -count=1 ./... || TEST_STATUS=$?
+
+# Stop sql-tap: it prints the report and exits 0 (clean) or 1 (problems found, or an error)
+kill "$CI_PID" 2>/dev/null || true
+CI_STATUS=0
+wait "$CI_PID" || CI_STATUS=$?
+
+# Fail if the tests failed, then if sql-tap did
+[ "$TEST_STATUS" -eq 0 ] || exit "$TEST_STATUS"
+exit "$CI_STATUS"
+```
+
+Unlike `run`, `-ci` does not wait for the subscription before your tests start or for in-flight events after they end, so it can miss the first and last queries.
+
+Add `-format=json` to print the report as JSON, or `-out=report.json` to also write it to a file. If no statements are captured, `-ci` prints a warning to stderr; check that your application connects through the proxy port, not the database port. It also prints a warning when sql-tapd dropped events because sql-tap did not keep up (the JSON `dropped_events` field). Neither warning changes the exit code of `-ci`.
 
 ### Measuring a command
 
