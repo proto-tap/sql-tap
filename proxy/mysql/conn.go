@@ -87,6 +87,7 @@ type conn struct {
 	upstreamConn net.Conn
 	events       chan<- proxy.Event
 
+	mu            sync.Mutex // guards the fields below, shared by both relay goroutines
 	preparedStmts map[uint32]*preparedStmt
 	lastCommand   byte
 	lastQuery     string
@@ -98,7 +99,6 @@ type conn struct {
 	state       responseState
 	skipPackets int // remaining param/column def packets to skip after StmtPrepareOK
 
-	mu      sync.Mutex
 	pending *proxy.Event
 }
 
@@ -200,6 +200,9 @@ func readLenEncInt(data []byte, offset int) (uint64, int) {
 //	+18 cap_flags_upper  (2 bytes)
 func clearCapabilityBits(pkt []byte, bits uint32) {
 	payload := pkt[4:]
+	if len(payload) == 0 {
+		return
+	}
 	// Find end of NUL-terminated server version string starting at offset 1.
 	nulIdx := bytes.IndexByte(payload[1:], 0x00)
 	if nulIdx < 0 {
@@ -381,6 +384,9 @@ func (c *conn) captureClientPacket(pkt []byte) {
 	cmd := payloadByte(pkt)
 	payload := pkt[4:]
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	switch cmd {
 	case comQuery:
 		q := string(payload[1:])
@@ -396,9 +402,7 @@ func (c *conn) captureClientPacket(pkt []byte) {
 			StartTime: time.Now(),
 			TxID:      r.txID,
 		}
-		c.mu.Lock()
 		c.pending = &ev
-		c.mu.Unlock()
 
 	case comStmtPrepare:
 		q := string(payload[1:])
@@ -431,9 +435,7 @@ func (c *conn) captureClientPacket(pkt []byte) {
 				StartTime: time.Now(),
 				TxID:      r.txID,
 			}
-			c.mu.Lock()
 			c.pending = &ev
-			c.mu.Unlock()
 		}
 
 	case comStmtClose:
@@ -447,6 +449,9 @@ func (c *conn) captureClientPacket(pkt []byte) {
 // ---------------- upstream capture (state machine) ----------------
 
 func (c *conn) captureUpstreamPacket(pkt []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	switch c.state {
 	case stateIdle:
 		return
@@ -530,10 +535,8 @@ func (c *conn) handleStmtPrepareOK(pkt []byte) {
 }
 
 func (c *conn) finalizeOK(pkt []byte) {
-	c.mu.Lock()
 	ev := c.pending
 	c.pending = nil
-	c.mu.Unlock()
 	if ev == nil {
 		return
 	}
@@ -550,10 +553,8 @@ func (c *conn) finalizeOK(pkt []byte) {
 }
 
 func (c *conn) finalizeError(pkt []byte) {
-	c.mu.Lock()
 	ev := c.pending
 	c.pending = nil
-	c.mu.Unlock()
 	if ev == nil {
 		return
 	}
@@ -571,10 +572,8 @@ func (c *conn) finalizeError(pkt []byte) {
 }
 
 func (c *conn) finalizeResultSet(_ []byte) {
-	c.mu.Lock()
 	ev := c.pending
 	c.pending = nil
-	c.mu.Unlock()
 	if ev == nil {
 		return
 	}
