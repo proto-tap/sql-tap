@@ -87,20 +87,31 @@ func (c *Client) Run(ctx context.Context, mode Mode, query string, args []string
 		q = strings.ReplaceAll(q, "?", "NULL")
 	}
 
-	if mode == Analyze {
-		if err := checkReadOnly(c.driver, q); err != nil {
-			return nil, err
-		}
-		return c.analyze(ctx, q, anyArgs)
+	if c.driver == Postgres {
+		return c.run(ctx, c.db, mode, "", q, anyArgs)
 	}
-	if err := checkPlannable(c.driver, q); err != nil {
-		return nil, err
+
+	// The SQL mode decides where quoted text ends, so read it from the session that gets the query.
+	conn, err := c.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("explain: connect: %w", err)
 	}
-	return fetchPlan(ctx, c.db, mode.prefix(c.driver)+q, anyArgs)
+	defer func() { _ = conn.Close() }()
+
+	var sqlMode string
+	if err := conn.QueryRowContext(ctx, "SELECT @@SESSION.sql_mode").Scan(&sqlMode); err != nil {
+		return nil, fmt.Errorf("explain: read sql_mode: %w", err)
+	}
+	return c.run(ctx, conn, mode, sqlMode, q, anyArgs)
 }
 
 type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+type session interface {
+	querier
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
 func fetchPlan(ctx context.Context, db querier, query string, args []any) (*Result, error) {
@@ -214,11 +225,26 @@ func (c *Client) Close() error {
 	return nil
 }
 
+func (c *Client) run(
+	ctx context.Context, db session, mode Mode, sqlMode, query string, args []any,
+) (*Result, error) {
+	if mode == Analyze {
+		if err := checkReadOnly(c.driver, sqlMode, query); err != nil {
+			return nil, err
+		}
+		return c.analyze(ctx, db, query, args)
+	}
+	if err := checkPlannable(c.driver, sqlMode, query); err != nil {
+		return nil, err
+	}
+	return fetchPlan(ctx, db, mode.prefix(c.driver)+query, args)
+}
+
 // analyze runs EXPLAIN ANALYZE in a transaction that is always rolled back, which
 // covers writes that the query text does not show, such as those made by functions.
-func (c *Client) analyze(ctx context.Context, query string, args []any) (*Result, error) {
+func (c *Client) analyze(ctx context.Context, db session, query string, args []any) (*Result, error) {
 	// TiDB rejects START TRANSACTION READ ONLY by default, so it relies on the rollback alone.
-	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: c.driver != TiDB})
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: c.driver != TiDB})
 	if err != nil {
 		return nil, fmt.Errorf("explain: begin: %w", err)
 	}

@@ -51,7 +51,7 @@ func openMySQL(t *testing.T) *sql.DB {
 	if err != nil {
 		t.Fatalf("start mysql container: %v", err)
 	}
-	return openContainer(t, ctr, "root:test@tcp(%s)/test")
+	return openContainer(t, ctr, "root:test@tcp(%s)/test?multiStatements=true")
 }
 
 func openContainer(t *testing.T, ctr testcontainers.Container, dsnFormat string) *sql.DB {
@@ -181,4 +181,60 @@ func TestRun_MySQL(t *testing.T) {
 	_, err := client.Run(t.Context(), explain.Analyze, "SELECT id FROM items WHERE wipe(id) > 0", nil)
 	assertReadOnlyTxError(t, err)
 	assertItemsKept(t, db)
+
+	checkSQLModes(t, db, client)
+}
+
+func checkSQLModes(t *testing.T, db *sql.DB, client *explain.Client) {
+	t.Helper()
+
+	db.SetMaxOpenConns(1) // keep the SQL mode set below
+
+	tests := []struct {
+		sqlMode string
+		allowed []string
+		refused []string
+	}{
+		{
+			sqlMode: "",
+			allowed: []string{
+				`SELECT id FROM items WHERE 'it\'s; 50%' LIKE '%50\%'`,
+				`SELECT '\'; COMMIT; DELETE FROM items; -- '`,
+				`SELECT "\"; COMMIT; DELETE FROM items; -- "`,
+			},
+		},
+		{
+			sqlMode: "NO_BACKSLASH_ESCAPES",
+			allowed: []string{`SELECT id FROM items WHERE 'C:\' <> "D:\"`},
+			refused: []string{
+				`SELECT '\'; COMMIT; DELETE FROM items; -- '`,
+				`SELECT "\"; COMMIT; DELETE FROM items; -- "`,
+			},
+		},
+		{
+			sqlMode: "ANSI_QUOTES",
+			allowed: []string{`SELECT 'it\'s' AS "\"`},
+			refused: []string{`SELECT 1 AS "\"; COMMIT; DELETE FROM items; -- "`},
+		},
+	}
+
+	for _, tt := range tests {
+		mustExec(t, db, "SET SESSION sql_mode = '"+tt.sqlMode+"'")
+
+		for _, mode := range []explain.Mode{explain.Explain, explain.Analyze} {
+			for _, query := range tt.allowed {
+				if _, err := client.Run(t.Context(), mode, query, nil); err != nil {
+					t.Errorf("sql_mode %q: %s on %q: %v", tt.sqlMode, mode, query, err)
+				}
+				assertItemsKept(t, db)
+			}
+			for _, query := range tt.refused {
+				_, err := client.Run(t.Context(), mode, query, nil)
+				if !errors.Is(err, explain.ErrNotPlannable) && !errors.Is(err, explain.ErrNotReadOnly) {
+					t.Errorf("sql_mode %q: %s on %q: got %v, want a refusal", tt.sqlMode, mode, query, err)
+				}
+				assertItemsKept(t, db)
+			}
+		}
+	}
 }

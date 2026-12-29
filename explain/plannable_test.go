@@ -67,7 +67,7 @@ func TestCheckPlannable(t *testing.T) {
 			t.Parallel()
 
 			for _, driver := range tt.drivers {
-				err := explain.CheckPlannable(driver, tt.query)
+				err := explain.CheckPlannable(driver, "", tt.query)
 				if tt.refused == "" {
 					if err != nil {
 						t.Errorf("driver %d: CheckPlannable(%q) = %v, want nil", driver, tt.query, err)

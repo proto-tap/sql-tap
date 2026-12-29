@@ -82,7 +82,7 @@ func TestCheckReadOnly(t *testing.T) {
 			t.Parallel()
 
 			for _, driver := range tt.drivers {
-				err := explain.CheckReadOnly(driver, tt.query)
+				err := explain.CheckReadOnly(driver, "", tt.query)
 				if tt.refused == "" {
 					if err != nil {
 						t.Errorf("driver %d: CheckReadOnly(%q) = %v, want nil", driver, tt.query, err)
@@ -95,6 +95,56 @@ func TestCheckReadOnly(t *testing.T) {
 				}
 				if !strings.Contains(err.Error(), tt.refused) || !strings.Contains(err.Error(), "plain EXPLAIN") {
 					t.Errorf("driver %d: message %q should contain %q and point to plain EXPLAIN", driver, err, tt.refused)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckReadOnly_SQLMode(t *testing.T) {
+	t.Parallel()
+
+	mysqlLike := []explain.Driver{explain.MySQL, explain.TiDB}
+	const (
+		noBackslash = "ONLY_FULL_GROUP_BY,NO_BACKSLASH_ESCAPES"
+		ansiQuotes  = "ANSI_QUOTES,STRICT_TRANS_TABLES"
+	)
+
+	tests := []struct {
+		name    string
+		drivers []explain.Driver
+		sqlMode string
+		query   string
+		refused string // expected reason; empty when the query is allowed
+	}{
+		{"trailing backslash", mysqlLike, noBackslash, `SELECT 'C:\'`, ""},
+		{"statement after single quotes", mysqlLike, noBackslash, `SELECT '\'; DELETE FROM t; -- '`, "multiple statements"},
+		{"statement after double quotes", mysqlLike, noBackslash, `SELECT "\"; DELETE FROM t; -- "`, "multiple statements"},
+		{"locking read after single quotes", mysqlLike, noBackslash, `SELECT '\' FROM t FOR UPDATE -- '`, "contains UPDATE"},
+		{"locking read after double quotes", mysqlLike, noBackslash, `SELECT "\" FROM t FOR SHARE -- "`, "FOR SHARE"},
+
+		{"escape in string", mysqlLike, ansiQuotes, `SELECT 'it\'s; DELETE'`, ""},
+		{"backslash in MySQL identifier", []explain.Driver{explain.MySQL}, ansiQuotes,
+			`SELECT 1 AS "\"; DELETE FROM t; -- "`, "multiple statements"},
+		{"escape in TiDB identifier", []explain.Driver{explain.TiDB}, ansiQuotes,
+			`SELECT 1 AS "\""; DELETE FROM t; -- "`, "multiple statements"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, driver := range tt.drivers {
+				err := explain.CheckReadOnly(driver, tt.sqlMode, tt.query)
+				if tt.refused == "" {
+					if err != nil {
+						t.Errorf("driver %d: CheckReadOnly(%q) = %v, want nil", driver, tt.query, err)
+					}
+					continue
+				}
+				if !errors.Is(err, explain.ErrNotReadOnly) || !strings.Contains(err.Error(), tt.refused) {
+					t.Errorf("driver %d: CheckReadOnly(%q) = %v, want ErrNotReadOnly with %q",
+						driver, tt.query, err, tt.refused)
 				}
 			}
 		})
