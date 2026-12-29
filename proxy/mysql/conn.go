@@ -37,10 +37,13 @@ const (
 	mysqlTypeNewDecimal byte = 0xf6
 )
 
-// preparedStmt holds the query and parameter count for a prepared statement.
+// preparedStmt holds what is needed to report executions of a prepared statement.
 type preparedStmt struct {
 	query     string
 	numParams int
+	// paramTypes are the types from the last execution that sent them.
+	// Clients may omit them on later executions.
+	paramTypes []byte
 }
 
 // MySQL command bytes.
@@ -84,7 +87,7 @@ type conn struct {
 	upstreamConn net.Conn
 	events       chan<- proxy.Event
 
-	preparedStmts map[uint32]preparedStmt
+	preparedStmts map[uint32]*preparedStmt
 	lastCommand   byte
 	lastQuery     string
 	lastStmtID    uint32
@@ -104,7 +107,7 @@ func newConn(clientConn, upstreamConn net.Conn, events chan<- proxy.Event) *conn
 		clientConn:    clientConn,
 		upstreamConn:  upstreamConn,
 		events:        events,
-		preparedStmts: make(map[uint32]preparedStmt),
+		preparedStmts: make(map[uint32]*preparedStmt),
 	}
 }
 
@@ -410,10 +413,14 @@ func (c *conn) captureClientPacket(pkt []byte) {
 		if len(payload) >= 5 {
 			stmtID := binary.LittleEndian.Uint32(payload[1:5])
 			c.lastStmtID = stmtID
-			stmt := c.preparedStmts[stmtID]
+			stmt, ok := c.preparedStmts[stmtID]
+			if !ok {
+				stmt = &preparedStmt{}
+			}
 			c.lastQuery = stmt.query
 
-			args := parseStmtExecuteArgs(payload, stmt.numParams)
+			args, types := parseStmtExecuteArgs(payload, stmt.numParams, stmt.paramTypes)
+			stmt.paramTypes = types
 
 			r := c.detectTx(stmt.query, proxy.OpExecute)
 			ev := proxy.Event{
@@ -504,7 +511,7 @@ func (c *conn) handleStmtPrepareOK(pkt []byte) {
 	numColumns := binary.LittleEndian.Uint16(payload[5:7])
 	numParams := binary.LittleEndian.Uint16(payload[7:9])
 
-	c.preparedStmts[stmtID] = preparedStmt{query: c.lastQuery, numParams: int(numParams)}
+	c.preparedStmts[stmtID] = &preparedStmt{query: c.lastQuery, numParams: int(numParams)}
 
 	// We need to skip param defs + EOF + column defs + EOF.
 	skip := 0
@@ -586,6 +593,8 @@ func isEOFPacket(pkt []byte) bool {
 // ---------------- COM_STMT_EXECUTE args parsing ----------------
 
 // parseStmtExecuteArgs extracts parameter values from a COM_STMT_EXECUTE payload.
+// It decodes them with the types in the payload, or with knownTypes if the
+// payload has none, and returns the types to use for the next execution.
 //
 // Payload layout (after command byte):
 //
@@ -600,16 +609,16 @@ func isEOFPacket(pkt []byte) bool {
 //	if bound == 1:
 //	  type descriptors     (2 bytes each: type + unsigned flag)
 //	  values               (variable, per type)
-func parseStmtExecuteArgs(payload []byte, numParams int) []string {
+func parseStmtExecuteArgs(payload []byte, numParams int, knownTypes []byte) ([]string, []byte) {
 	if numParams == 0 {
-		return nil
+		return nil, nil
 	}
 
 	// offset 1..4 = stmt_id, 5 = flags, 6..9 = iteration_count
 	off := 10 // past command(1) + stmt_id(4) + flags(1) + iteration_count(4)
 	nullBitmapLen := (numParams + 7) / 8
 	if off+nullBitmapLen+1 > len(payload) {
-		return nil
+		return nil, knownTypes
 	}
 
 	nullBitmap := payload[off : off+nullBitmapLen]
@@ -618,22 +627,25 @@ func parseStmtExecuteArgs(payload []byte, numParams int) []string {
 	boundFlag := payload[off]
 	off++
 
-	args := make([]string, numParams)
-
 	// Read type descriptors if new params are bound.
-	types := make([]byte, numParams)
+	types := knownTypes
 	if boundFlag == 1 {
 		if off+numParams*2 > len(payload) {
-			return nil
+			return nil, knownTypes
 		}
+		types = make([]byte, numParams)
 		for i := range numParams {
 			types[i] = payload[off+i*2]
 			// payload[off+i*2+1] is the unsigned flag; ignored for string representation.
 		}
 		off += numParams * 2
 	}
+	if len(types) != numParams {
+		return nil, knownTypes
+	}
 
 	// Read values.
+	args := make([]string, numParams)
 	for i := range numParams {
 		// Check NULL bitmap: bit (i) in byte (i/8), bit position (i%8).
 		if nullBitmap[i/8]&(1<<(i%8)) != 0 {
@@ -647,7 +659,7 @@ func parseStmtExecuteArgs(payload []byte, numParams int) []string {
 		off += n
 	}
 
-	return args
+	return args, types
 }
 
 // readBinaryValue reads a single binary-encoded parameter value at offset,
@@ -709,12 +721,11 @@ func readBinaryValue(data []byte, off int, typ byte) (string, int) {
 	if n == 0 {
 		return "?", 0
 	}
-	off += n
-	end := off + int(length) //nolint:gosec // practically won't overflow
-	if end > len(data) {
+	rest := data[off+n:]
+	if length > uint64(len(rest)) {
 		return "?", 0
 	}
-	return string(data[off:end]), n + int(length) //nolint:gosec // practically won't overflow
+	return string(rest[:length]), n + int(length) //nolint:gosec // bounded by len(rest)
 }
 
 // ---------------- transaction detection ----------------
