@@ -11,6 +11,8 @@ your application code.
 ![tui](./docs/tui.gif)
 ![web](./docs/web.png)
 
+By the same author: [agentig](https://agentig.app), a paid Git client for Mac with a built-in terminal for running coding agents such as Claude Code.
+
 ## Installation
 
 ### Homebrew
