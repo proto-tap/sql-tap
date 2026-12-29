@@ -1,0 +1,164 @@
+package explain_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/mysql"
+	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/proto-tap/sql-tap/dsn"
+	"github.com/proto-tap/sql-tap/explain"
+)
+
+func openPostgres(t *testing.T) *sql.DB {
+	t.Helper()
+
+	ctx := t.Context()
+	ctr, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        "postgres:17-alpine",
+			Env:          map[string]string{"POSTGRES_PASSWORD": "test"},
+			ExposedPorts: []string{"5432/tcp"},
+			WaitingFor: wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).
+				WithStartupTimeout(30 * time.Second),
+		},
+		Started: true,
+	})
+	if err != nil {
+		t.Fatalf("start postgres container: %v", err)
+	}
+	return openContainer(t, ctr, "postgres://postgres:test@%s/postgres?sslmode=disable")
+}
+
+func openMySQL(t *testing.T) *sql.DB {
+	t.Helper()
+
+	ctr, err := mysql.Run(t.Context(), "mysql:8",
+		mysql.WithDatabase("test"),
+		mysql.WithUsername("root"),
+		mysql.WithPassword("test"),
+	)
+	if err != nil {
+		t.Fatalf("start mysql container: %v", err)
+	}
+	return openContainer(t, ctr, "root:test@tcp(%s)/test")
+}
+
+func openContainer(t *testing.T, ctr testcontainers.Container, dsnFormat string) *sql.DB {
+	t.Helper()
+
+	t.Cleanup(func() {
+		if err := ctr.Terminate(context.Background()); err != nil {
+			t.Logf("terminate container: %v", err)
+		}
+	})
+	addr, err := ctr.Endpoint(t.Context(), "")
+	if err != nil {
+		t.Fatalf("get endpoint: %v", err)
+	}
+	db, err := dsn.Open(fmt.Sprintf(dsnFormat, addr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func mustExec(t *testing.T, db *sql.DB, stmts ...string) {
+	t.Helper()
+
+	for _, stmt := range stmts {
+		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+}
+
+func assertItemsKept(t *testing.T, db *sql.DB) {
+	t.Helper()
+
+	var got int
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM items").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != 2 {
+		t.Errorf("items has %d rows, want 2", got)
+	}
+}
+
+func assertReadOnlyTxError(t *testing.T, err error) {
+	t.Helper()
+
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "only transaction") {
+		t.Errorf("got %v, want a read-only transaction error", err)
+	}
+}
+
+func checkRun(t *testing.T, db *sql.DB, driver explain.Driver) {
+	t.Helper()
+
+	ctx := t.Context()
+	client := explain.NewClient(db, driver)
+
+	mustExec(t, db, "CREATE TABLE items (id INT PRIMARY KEY)", "INSERT INTO items VALUES (1), (2)")
+
+	if _, err := client.Run(ctx, explain.Analyze, "DELETE FROM items", nil); !errors.Is(err, explain.ErrNotReadOnly) {
+		t.Errorf("ANALYZE on DELETE: got %v, want ErrNotReadOnly", err)
+	}
+	assertItemsKept(t, db)
+
+	explained, err := client.Run(ctx, explain.Explain, "DELETE FROM items WHERE id = 1", nil)
+	if err != nil {
+		t.Errorf("EXPLAIN on DELETE: %v", err)
+	} else if explained.Plan == "" {
+		t.Error("EXPLAIN on DELETE returned an empty plan")
+	}
+	assertItemsKept(t, db)
+
+	analyzed, err := client.Run(ctx, explain.Analyze, "SELECT id FROM items WHERE id > 0", nil)
+	if err != nil {
+		t.Fatalf("ANALYZE on SELECT: %v", err)
+	}
+	if !strings.Contains(analyzed.Plan, "actual") {
+		t.Errorf("ANALYZE plan has no actual measurements:\n%s", analyzed.Plan)
+	}
+}
+
+func TestRun_Postgres(t *testing.T) {
+	t.Parallel()
+
+	db := openPostgres(t)
+	checkRun(t, db, explain.Postgres)
+
+	mustExec(t, db, `CREATE FUNCTION wipe() RETURNS int LANGUAGE sql AS 'DELETE FROM items; SELECT 1'`)
+	client := explain.NewClient(db, explain.Postgres)
+	_, err := client.Run(t.Context(), explain.Analyze, "SELECT wipe()", nil)
+	assertReadOnlyTxError(t, err)
+	assertItemsKept(t, db)
+}
+
+func TestRun_MySQL(t *testing.T) {
+	t.Parallel()
+
+	db := openMySQL(t)
+	checkRun(t, db, explain.MySQL)
+
+	mustExec(t, db,
+		"SET GLOBAL log_bin_trust_function_creators = 1",
+		"CREATE FUNCTION wipe(n INT) RETURNS INT BEGIN DELETE FROM items; RETURN n; END",
+	)
+	client := explain.NewClient(db, explain.MySQL)
+	_, err := client.Run(t.Context(), explain.Analyze, "SELECT id FROM items WHERE wipe(id) > 0", nil)
+	assertReadOnlyTxError(t, err)
+	assertItemsKept(t, db)
+}

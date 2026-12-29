@@ -75,6 +75,8 @@ func NewClient(db *sql.DB, driver Driver) *Client {
 }
 
 // Run executes EXPLAIN or EXPLAIN ANALYZE for the given query with optional args.
+// EXPLAIN ANALYZE runs the query, so it is refused with ErrNotReadOnly unless the
+// query is clearly read-only.
 func (c *Client) Run(ctx context.Context, mode Mode, query string, args []string) (*Result, error) {
 	anyArgs := buildAnyArgs(query, args)
 
@@ -84,8 +86,22 @@ func (c *Client) Run(ctx context.Context, mode Mode, query string, args []string
 		q = strings.ReplaceAll(q, "?", "NULL")
 	}
 
+	if mode == Analyze {
+		if err := checkReadOnly(c.driver, q); err != nil {
+			return nil, err
+		}
+		return c.analyze(ctx, q, anyArgs)
+	}
+	return fetchPlan(ctx, c.db, mode.prefix(c.driver)+q, anyArgs)
+}
+
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func fetchPlan(ctx context.Context, db querier, query string, args []any) (*Result, error) {
 	start := time.Now()
-	rows, err := c.db.QueryContext(ctx, mode.prefix(c.driver)+q, anyArgs...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("explain: query: %w", err)
 	}
@@ -192,4 +208,17 @@ func (c *Client) Close() error {
 		return fmt.Errorf("explain: close: %w", err)
 	}
 	return nil
+}
+
+// analyze runs EXPLAIN ANALYZE in a transaction that is always rolled back, which
+// covers writes that the query text does not show, such as those made by functions.
+func (c *Client) analyze(ctx context.Context, query string, args []any) (*Result, error) {
+	// TiDB rejects START TRANSACTION READ ONLY by default, so it relies on the rollback alone.
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: c.driver != TiDB})
+	if err != nil {
+		return nil, fmt.Errorf("explain: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	return fetchPlan(ctx, tx, Analyze.prefix(c.driver)+query, args)
 }
