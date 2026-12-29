@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"google.golang.org/grpc/status"
 
 	"github.com/proto-tap/sql-tap/clipboard"
 	"github.com/proto-tap/sql-tap/explain"
@@ -74,7 +75,8 @@ func (m Model) updateExplain(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) explainLines() []string {
 	if m.explainErr != nil {
-		return []string{"Error: " + m.explainErr.Error()}
+		text := "Error: " + status.Convert(m.explainErr).Message()
+		return strings.Split(ansi.Wrap(text, max(m.width-4, 20), ""), "\n")
 	}
 	if m.explainPlan == "" {
 		return []string{"Running " + m.explainMode.String() + "..."}
