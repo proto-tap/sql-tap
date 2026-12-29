@@ -73,7 +73,7 @@ func TestRun_StatementsSent(t *testing.T) {
 		mode    explain.Mode
 		query   string
 		want    []string
-		refused bool
+		refused error
 	}{
 		{
 			name: "postgres analyze", driver: explain.Postgres, mode: explain.Analyze, query: "SELECT 1",
@@ -92,16 +92,28 @@ func TestRun_StatementsSent(t *testing.T) {
 			want: []string{"EXPLAIN DELETE FROM t"},
 		},
 		{
+			name: "postgres plain explain with options", driver: explain.Postgres, mode: explain.Explain,
+			query: "(ANALYZE) DELETE FROM t", refused: explain.ErrNotPlannable,
+		},
+		{
+			name: "mysql plain explain with options", driver: explain.MySQL, mode: explain.Explain,
+			query: "ANALYZE DELETE FROM t", refused: explain.ErrNotPlannable,
+		},
+		{
+			name: "tidb plain explain with options", driver: explain.TiDB, mode: explain.Explain,
+			query: "ANALYZE DELETE FROM t", refused: explain.ErrNotPlannable,
+		},
+		{
 			name: "postgres analyze on a write", driver: explain.Postgres, mode: explain.Analyze, query: "DELETE FROM t",
-			refused: true,
+			refused: explain.ErrNotReadOnly,
 		},
 		{
 			name: "mysql analyze on a write", driver: explain.MySQL, mode: explain.Analyze, query: "DELETE FROM t",
-			refused: true,
+			refused: explain.ErrNotReadOnly,
 		},
 		{
 			name: "tidb analyze on a write", driver: explain.TiDB, mode: explain.Analyze, query: "DELETE FROM t",
-			refused: true,
+			refused: explain.ErrNotReadOnly,
 		},
 	}
 
@@ -114,11 +126,8 @@ func TestRun_StatementsSent(t *testing.T) {
 			t.Cleanup(func() { _ = client.Close() })
 
 			_, err := client.Run(t.Context(), tt.mode, tt.query, nil)
-			if got := errors.Is(err, explain.ErrNotReadOnly); got != tt.refused {
-				t.Errorf("refused = %v (err %v), want %v", got, err, tt.refused)
-			}
-			if !tt.refused && err != nil {
-				t.Errorf("unexpected error: %v", err)
+			if !errors.Is(err, tt.refused) {
+				t.Errorf("got error %v, want %v", err, tt.refused)
 			}
 			if !slices.Equal(rec.log, tt.want) {
 				t.Errorf("sent %q, want %q", rec.log, tt.want)
