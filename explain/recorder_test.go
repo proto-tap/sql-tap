@@ -19,6 +19,7 @@ var (
 	_ driver.QueryerContext = (*recorder)(nil)
 	_ driver.Tx             = (*recorder)(nil)
 	_ driver.Rows           = (*textRows)(nil)
+	_ driver.Stmt           = (*recorderStmt)(nil)
 )
 
 const readSQLMode = "SELECT @@SESSION.sql_mode"
@@ -51,8 +52,9 @@ func (r *recorder) Connect(context.Context) (driver.Conn, error) { return r, nil
 func (r *recorder) Driver() driver.Driver                        { return nil }
 func (r *recorder) Close() error                                 { return nil }
 
-func (r *recorder) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.New("not supported")
+func (r *recorder) Prepare(query string) (driver.Stmt, error) {
+	r.log = append(r.log, "PREPARE "+query)
+	return &recorderStmt{rec: r}, nil
 }
 
 func (r *recorder) Begin() (driver.Tx, error) {
@@ -86,6 +88,22 @@ func (r *recorder) QueryContext(_ context.Context, query string, _ []driver.Name
 	return &textRows{}, nil
 }
 
+type recorderStmt struct {
+	rec *recorder
+}
+
+func (s *recorderStmt) Close() error  { return nil }
+func (s *recorderStmt) NumInput() int { return -1 }
+
+func (s *recorderStmt) Exec([]driver.Value) (driver.Result, error) {
+	return nil, errors.New("not supported")
+}
+
+func (s *recorderStmt) Query([]driver.Value) (driver.Rows, error) {
+	s.rec.log = append(s.rec.log, "EXECUTE")
+	return &textRows{}, nil
+}
+
 func TestRun_StatementsSent(t *testing.T) {
 	t.Parallel()
 
@@ -104,15 +122,19 @@ func TestRun_StatementsSent(t *testing.T) {
 		},
 		{
 			name: "mysql analyze", driver: explain.MySQL, mode: explain.Analyze, query: "SELECT ?",
-			want: []string{readSQLMode, "BEGIN READ ONLY", "EXPLAIN ANALYZE SELECT NULL", "ROLLBACK"},
+			want: []string{readSQLMode, "BEGIN READ ONLY", "PREPARE EXPLAIN ANALYZE SELECT NULL", "EXECUTE", "ROLLBACK"},
 		},
 		{
 			name: "tidb analyze", driver: explain.TiDB, mode: explain.Analyze, query: "SELECT 1",
-			want: []string{readSQLMode, "BEGIN", "EXPLAIN ANALYZE SELECT 1", "ROLLBACK"},
+			want: []string{readSQLMode, "BEGIN", "PREPARE EXPLAIN ANALYZE SELECT 1", "EXECUTE", "ROLLBACK"},
 		},
 		{
 			name: "plain explain on a write", driver: explain.Postgres, mode: explain.Explain, query: "DELETE FROM t",
 			want: []string{"EXPLAIN DELETE FROM t"},
+		},
+		{
+			name: "mysql plain explain", driver: explain.MySQL, mode: explain.Explain, query: "DELETE FROM t",
+			want: []string{readSQLMode, "PREPARE EXPLAIN FORMAT=TREE DELETE FROM t", "EXECUTE"},
 		},
 		{
 			name: "postgres plain explain with options", driver: explain.Postgres, mode: explain.Explain,

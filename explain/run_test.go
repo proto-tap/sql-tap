@@ -183,6 +183,16 @@ func TestRun_MySQL(t *testing.T) {
 	assertItemsKept(t, db)
 
 	checkSQLModes(t, db, client)
+
+	// 0x95 0x5C is one Shift_JIS character, so its second byte is not a backslash to the server.
+	mustExec(t, db, "SET SESSION sql_mode = ''", "SET NAMES sjis")
+	for _, mode := range []explain.Mode{explain.Explain, explain.Analyze} {
+		query := "SELECT '\x95\x5c'; COMMIT; DELETE FROM items; -- '"
+		if _, err := client.Run(t.Context(), mode, query, nil); err == nil {
+			t.Errorf("%s ran several statements", mode)
+		}
+		assertItemsKept(t, db)
+	}
 }
 
 func checkSQLModes(t *testing.T, db *sql.DB, client *explain.Client) {

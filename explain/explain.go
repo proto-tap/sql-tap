@@ -107,6 +107,7 @@ func (c *Client) Run(ctx context.Context, mode Mode, query string, args []string
 
 type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
 }
 
 type session interface {
@@ -114,9 +115,21 @@ type session interface {
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
-func fetchPlan(ctx context.Context, db querier, query string, args []any) (*Result, error) {
+func fetchPlan(ctx context.Context, driver Driver, db querier, query string, args []any) (*Result, error) {
 	start := time.Now()
-	rows, err := db.QueryContext(ctx, query, args...)
+
+	send := func() (*sql.Rows, error) { return db.QueryContext(ctx, query, args...) }
+	if driver != Postgres {
+		// MySQL and TiDB refuse to prepare several statements, even with multiStatements=true.
+		stmt, err := db.PrepareContext(ctx, query)
+		if err != nil {
+			return nil, fmt.Errorf("explain: prepare: %w", err)
+		}
+		defer func() { _ = stmt.Close() }()
+		send = func() (*sql.Rows, error) { return stmt.QueryContext(ctx, args...) }
+	}
+
+	rows, err := send()
 	if err != nil {
 		return nil, fmt.Errorf("explain: query: %w", err)
 	}
@@ -237,7 +250,7 @@ func (c *Client) run(
 	if err := checkPlannable(c.driver, sqlMode, query); err != nil {
 		return nil, err
 	}
-	return fetchPlan(ctx, db, mode.prefix(c.driver)+query, args)
+	return fetchPlan(ctx, c.driver, db, mode.prefix(c.driver)+query, args)
 }
 
 // analyze runs EXPLAIN ANALYZE in a transaction that is always rolled back, which
@@ -250,5 +263,5 @@ func (c *Client) analyze(ctx context.Context, db session, query string, args []a
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	return fetchPlan(ctx, tx, Analyze.prefix(c.driver)+query, args)
+	return fetchPlan(ctx, c.driver, tx, Analyze.prefix(c.driver)+query, args)
 }
