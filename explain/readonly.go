@@ -147,14 +147,16 @@ func tokenize(driver Driver, sqlMode, query string) ([]string, error) {
 			i += n
 
 		case c == '\'', c == '"', c == '`' && mysqlLike:
-			var backslash bool
-			if mysqlLike {
-				backslash = mysqlEscapes(driver, sqlMode, c)
-			} else {
+			var n int
+			switch {
+			case mysqlLike:
+				n = quotedLen(rest, mysqlEscapes(driver, sqlMode, c))
+			case c == '\'' && endsWithE(query[:i], tokens):
 				// E'...' is the only PostgreSQL literal with backslash escapes.
-				backslash = c == '\'' && endsWithE(query[:i], tokens)
+				n = escapeStringLen(rest)
+			default:
+				n = quotedLen(rest, false)
 			}
-			n := quotedLen(rest, backslash)
 			if n < 0 {
 				return nil, errors.New("unterminated quote")
 			}
@@ -259,6 +261,51 @@ func quotedLen(s string, backslash bool) int {
 			i++
 		default:
 			return i + 1
+		}
+	}
+	return -1
+}
+
+// escapeStringLen returns the length of the PostgreSQL E'...' string whose opening
+// quote s starts with, or -1. The escapes also apply to the fragments that continue it.
+func escapeStringLen(s string) int {
+	end := 0
+	for {
+		n := quotedLen(s[end:], true)
+		if n < 0 {
+			return -1
+		}
+		end += n
+		gap := continuationGap(s[end:])
+		if gap < 0 {
+			return end
+		}
+		end += gap
+	}
+}
+
+// continuationGap returns the distance from the end of a PostgreSQL string to the
+// quote that continues it, or -1. Only whitespace and line comments may lie between
+// them, with at least one newline.
+func continuationGap(s string) int {
+	newline := false
+	for i := 0; i < len(s); {
+		switch {
+		case s[i] == '\n' || s[i] == '\r':
+			newline = true
+			i++
+		case isSpace(s[i]):
+			i++
+		case strings.HasPrefix(s[i:], "--"):
+			n := strings.IndexAny(s[i:], "\n\r")
+			if n < 0 {
+				return -1
+			}
+			i += n
+		case s[i] == '\'' && newline:
+			return i
+		default:
+			return -1
 		}
 	}
 	return -1

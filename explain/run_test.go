@@ -37,7 +37,9 @@ func openPostgres(t *testing.T) *sql.DB {
 	if err != nil {
 		t.Fatalf("start postgres container: %v", err)
 	}
-	return openContainer(t, ctr, "postgres://postgres:test@%s/postgres?sslmode=disable")
+	// The simple protocol runs several statements, so one that slips past the checks shows.
+	return openContainer(t, ctr,
+		"postgres://postgres:test@%s/postgres?sslmode=disable&default_query_exec_mode=simple_protocol")
 }
 
 func openMySQL(t *testing.T) *sql.DB {
@@ -165,6 +167,24 @@ func TestRun_Postgres(t *testing.T) {
 	_, err := client.Run(t.Context(), explain.Analyze, "SELECT wipe()", nil)
 	assertReadOnlyTxError(t, err)
 	assertItemsKept(t, db)
+
+	for _, mode := range []explain.Mode{explain.Explain, explain.Analyze} {
+		for _, query := range []string{
+			"SELECT E'a'\n'it\\'s'",
+			"SELECT E'a' -- b\r\n\t-- c\n 'it\\'s' FROM items",
+		} {
+			if _, err := client.Run(t.Context(), mode, query, nil); err != nil {
+				t.Errorf("%s on %q: %v", mode, query, err)
+			}
+		}
+
+		query := "SELECT E'a'\n'\\''; COMMIT; DELETE FROM items; --'"
+		_, err := client.Run(t.Context(), mode, query, nil)
+		if !errors.Is(err, explain.ErrNotPlannable) && !errors.Is(err, explain.ErrNotReadOnly) {
+			t.Errorf("%s on %q: got %v, want a refusal", mode, query, err)
+		}
+		assertItemsKept(t, db)
+	}
 }
 
 func TestRun_MySQL(t *testing.T) {
