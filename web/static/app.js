@@ -255,7 +255,7 @@ function fmtTime(iso) {
 function escapeHTML(s) {
   const el = document.createElement('span');
   el.textContent = s;
-  return el.innerHTML;
+  return el.innerHTML.replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
 const TX_SKIP_OPS = new Set(['Begin', 'Commit', 'Rollback', 'Bind', 'Prepare']);
