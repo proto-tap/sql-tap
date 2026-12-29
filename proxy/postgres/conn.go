@@ -525,9 +525,13 @@ func (c *conn) detectTx(query string, defaultOp proxy.Op) txDetectResult {
 		prev := c.activeTxID
 		c.activeTxID = ""
 		return txDetectResult{txID: prev, op: proxy.OpCommit}
-	case isRollbackToSavepoint(upper):
+	case isRollbackToSavepoint(upper), isAbortToSavepoint(upper):
 		// ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] undoes work inside the
-		// transaction; the transaction itself stays open.
+		// transaction; the transaction itself stays open. ABORT has no ... TO form
+		// (gram.y: ABORT_P opt_transaction), so ABORT ... TO is a syntax error: the
+		// server rejects it and leaves the transaction open in the aborted state, so
+		// it records no boundary either rather than clearing a transaction the server
+		// still holds.
 		return txDetectResult{txID: c.activeTxID, op: defaultOp}
 	case strings.HasPrefix(upper, "ROLLBACK"), strings.HasPrefix(upper, "ABORT"):
 		prev := c.activeTxID
@@ -539,21 +543,31 @@ func (c *conn) detectTx(query string, defaultOp proxy.Op) txDetectResult {
 
 // isRollbackToSavepoint reports whether upper is ROLLBACK [WORK | TRANSACTION] TO,
 // the statement that undoes work inside a transaction without ending it.
+func isRollbackToSavepoint(upper string) bool {
+	return isToForm(upper, "ROLLBACK")
+}
+
+// isAbortToSavepoint reports whether upper is ABORT [WORK | TRANSACTION] TO.
 //
-// Only ROLLBACK has this form. PostgreSQL's grammar (gram.y, TransactionStmt) has
-// `ROLLBACK opt_transaction TO [SAVEPOINT] name` and `ABORT_P opt_transaction`, with
-// no ABORT ... TO production at all, so `ABORT TO SAVEPOINT x` is a syntax error and
-// is left to the generic ABORT branch below rather than treated as a savepoint
-// rollback. Do not add ABORT here: it would keep a transaction open for a statement
-// the server rejects.
+// ABORT is a spelling of ROLLBACK, but PostgreSQL's grammar (gram.y, TransactionStmt)
+// has `ROLLBACK opt_transaction TO [SAVEPOINT] name` and `ABORT_P opt_transaction`,
+// with no ABORT ... TO production at all. The statement is a syntax error, the server
+// rejects it, and the transaction stays open in the aborted state, so it ends nothing.
+// It is classified here, with the invalid ROLLBACK TO forms, rather than left to the
+// generic ABORT branch, which would clear a transaction the server still holds.
+func isAbortToSavepoint(upper string) bool {
+	return isToForm(upper, "ABORT")
+}
+
+// isToForm reports whether upper is verb [WORK | TRANSACTION] TO, whatever follows.
 //
 // The words are split rather than prefix-matched so a newline or a tab between them
 // does not defeat it, and a trailing semicolon is dropped first so `ROLLBACK TO;`
 // and `ROLLBACK TO` - both invalid, neither worth distinguishing - are classified
 // the same way instead of landing on opposite sides.
-func isRollbackToSavepoint(upper string) bool {
+func isToForm(upper, verb string) bool {
 	words := strings.Fields(strings.TrimSuffix(strings.TrimSpace(upper), ";"))
-	if len(words) < 2 || words[0] != "ROLLBACK" {
+	if len(words) < 2 || words[0] != verb {
 		return false
 	}
 	next := 1
