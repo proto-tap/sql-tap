@@ -154,6 +154,13 @@ Flags:
 Set `DATABASE_URL` (or the env var specified by `-dsn-env`) to enable EXPLAIN support. Without it, the proxy still
 captures queries but EXPLAIN is disabled.
 
+EXPLAIN ANALYZE executes the statement, so sql-tapd refuses it for anything that is not clearly read-only: writes,
+data-modifying CTEs, `SELECT INTO`, locking reads such as `FOR UPDATE`, and multiple statements. The check looks at the
+query text and prefers to refuse when in doubt. Plain EXPLAIN does not run the statement and works for writes too.
+Statements that pass run in a transaction that is rolled back, and that is read-only on PostgreSQL and MySQL, so a
+`SELECT` calling a function that writes to a table changes nothing. Effects outside the transaction, such as advancing a
+sequence on TiDB, are not undone.
+
 ### Config file
 
 Instead of passing flags on every invocation, you can create a `.sql-tap.yaml` in your project directory:

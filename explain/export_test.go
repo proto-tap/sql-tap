@@ -4,6 +4,7 @@ package explain
 
 var (
 	BuildAnyArgs         = buildAnyArgs
+	CheckReadOnly        = checkReadOnly
 	ParseTimestampParams = parseTimestampParams
 	ParsePGTimestamp     = parsePGTimestamp
 )

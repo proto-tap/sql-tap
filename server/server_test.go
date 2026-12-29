@@ -1,23 +1,27 @@
 package server_test
 
 import (
+	"database/sql"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/proto-tap/sql-tap/broker"
+	"github.com/proto-tap/sql-tap/explain"
 	tapv1 "github.com/proto-tap/sql-tap/gen/tap/v1"
 	"github.com/proto-tap/sql-tap/proxy"
 	"github.com/proto-tap/sql-tap/server"
 )
 
-func startServer(t *testing.T, b *broker.Broker) tapv1.TapServiceClient {
+func startServer(t *testing.T, b *broker.Broker, explainClient *explain.Client) tapv1.TapServiceClient {
 	t.Helper()
 
 	var lc net.ListenConfig
@@ -26,7 +30,7 @@ func startServer(t *testing.T, b *broker.Broker) tapv1.TapServiceClient {
 		t.Fatal(err)
 	}
 
-	srv := server.New(b, nil)
+	srv := server.New(b, explainClient)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 
@@ -43,7 +47,7 @@ func TestWatch(t *testing.T) {
 	t.Parallel()
 
 	b := broker.New(8)
-	client := startServer(t, b)
+	client := startServer(t, b, nil)
 
 	ctx := t.Context()
 	stream, err := client.Watch(ctx, &tapv1.WatchRequest{})
@@ -81,7 +85,7 @@ func TestWatch_SendsSubscribedHeaderBeforeEvents(t *testing.T) {
 	t.Parallel()
 
 	b := broker.New(8)
-	client := startServer(t, b)
+	client := startServer(t, b, nil)
 
 	stream, err := client.Watch(t.Context(), &tapv1.WatchRequest{})
 	if err != nil {
@@ -113,7 +117,7 @@ func burst(t *testing.T, reportDrops bool, n int) <-chan *tapv1.WatchResponse {
 	t.Helper()
 
 	b := broker.New(1)
-	client := startServer(t, b)
+	client := startServer(t, b, nil)
 
 	stream, err := client.Watch(t.Context(), &tapv1.WatchRequest{ReportDrops: reportDrops})
 	if err != nil {
@@ -189,7 +193,7 @@ func TestWatch_MultipleEvents(t *testing.T) {
 	t.Parallel()
 
 	b := broker.New(8)
-	client := startServer(t, b)
+	client := startServer(t, b, nil)
 
 	ctx := t.Context()
 	stream, err := client.Watch(ctx, &tapv1.WatchRequest{})
@@ -222,7 +226,7 @@ func TestExplain_NotConfigured(t *testing.T) {
 	t.Parallel()
 
 	b := broker.New(8)
-	client := startServer(t, b) // explainClient is nil
+	client := startServer(t, b, nil)
 
 	ctx := t.Context()
 	_, err := client.Explain(ctx, &tapv1.ExplainRequest{
@@ -238,5 +242,25 @@ func TestExplain_NotConfigured(t *testing.T) {
 	}
 	if st.Code() != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition, got %v", st.Code())
+	}
+}
+
+func TestExplain_AnalyzeRefusedOnWrite(t *testing.T) {
+	t.Parallel()
+
+	// Nothing listens on this port, so reaching the database would fail differently.
+	db, err := sql.Open("pgx", "postgres://127.0.0.1:1/none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	client := startServer(t, broker.New(8), explain.NewClient(db, explain.Postgres))
+
+	_, err = client.Explain(t.Context(), &tapv1.ExplainRequest{Query: "DELETE FROM users", Analyze: true})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), explain.ErrNotReadOnly.Error()) {
+		t.Errorf("got %v, want a refusal", err)
 	}
 }

@@ -1,0 +1,231 @@
+package explain
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// ErrNotReadOnly reports that EXPLAIN ANALYZE was refused before reaching the database.
+var ErrNotReadOnly = errors.New("EXPLAIN ANALYZE refused")
+
+func refuse(reason string) error {
+	return fmt.Errorf(
+		"%w: it would run this statement, which is not clearly read-only (%s). "+
+			"Use plain EXPLAIN to see the plan without running it",
+		ErrNotReadOnly, reason,
+	)
+}
+
+// checkReadOnly returns an error wrapping ErrNotReadOnly unless query is a single
+// statement that is clearly read-only. It errs on the side of refusing: an unquoted
+// column named "update" is enough.
+func checkReadOnly(driver Driver, query string) error {
+	tokens, err := tokenize(driver, query)
+	if err != nil {
+		return refuse(err.Error())
+	}
+
+	for len(tokens) > 0 && tokens[len(tokens)-1] == ";" {
+		tokens = tokens[:len(tokens)-1]
+	}
+
+	first := ""
+	for _, tok := range tokens {
+		if tok != "(" {
+			first = tok
+			break
+		}
+	}
+	switch first {
+	case "SELECT", "WITH", "TABLE", "VALUES":
+	case "":
+		return refuse("no statement found")
+	default:
+		return refuse("starts with " + first)
+	}
+
+	for i, tok := range tokens {
+		next := ""
+		if i+1 < len(tokens) {
+			next = tokens[i+1]
+		}
+		switch tok {
+		case ";":
+			return refuse("multiple statements")
+		case "INSERT", "UPDATE", "DELETE", "MERGE", "INTO":
+			return refuse("contains " + tok)
+		case "FOR":
+			// FOR UPDATE and FOR NO KEY UPDATE are caught by UPDATE.
+			if next == "SHARE" || next == "KEY" {
+				return refuse("locks rows with FOR " + next)
+			}
+		case "LOCK":
+			if next == "IN" {
+				return refuse("locks rows with LOCK IN SHARE MODE")
+			}
+		}
+	}
+	return nil
+}
+
+// tokenize splits query into uppercased unquoted words and single punctuation bytes.
+// Comments are dropped and quoted text becomes a "'" token, so neither can be
+// mistaken for a keyword.
+func tokenize(driver Driver, query string) ([]string, error) {
+	mysqlLike := driver == MySQL || driver == TiDB
+
+	var tokens []string
+	for i := 0; i < len(query); {
+		rest := query[i:]
+		c := query[i]
+		switch {
+		case isSpace(c):
+			i++
+
+		case isLineComment(rest, mysqlLike):
+			// PostgreSQL also ends a line comment at a carriage return.
+			terminators := "\n\r"
+			if mysqlLike {
+				terminators = "\n"
+			}
+			n := strings.IndexAny(rest, terminators)
+			if n < 0 {
+				return tokens, nil
+			}
+			i += n + 1
+
+		case strings.HasPrefix(rest, "/*"):
+			if mysqlLike && isExecutableComment(rest) {
+				return nil, errors.New("contains an executable comment")
+			}
+			n := blockCommentLen(rest, !mysqlLike)
+			if n < 0 {
+				return nil, errors.New("unterminated comment")
+			}
+			i += n
+
+		case c == '\'', c == '"', c == '`' && mysqlLike:
+			backslash := mysqlLike && c != '`'
+			if !mysqlLike && c == '\'' {
+				// E'...' is the only PostgreSQL literal with backslash escapes.
+				backslash = i > 0 && (query[i-1] == 'e' || query[i-1] == 'E') && tokens[len(tokens)-1] == "E"
+			}
+			n := quotedLen(rest, backslash)
+			if n < 0 {
+				return nil, errors.New("unterminated quote")
+			}
+			tokens = append(tokens, "'")
+			i += n
+
+		case c == '$' && !mysqlLike:
+			tag := dollarTag(rest)
+			if tag == "" {
+				tokens = append(tokens, "$")
+				i++
+				continue
+			}
+			n := strings.Index(rest[len(tag):], tag)
+			if n < 0 {
+				return nil, errors.New("unterminated quote")
+			}
+			tokens = append(tokens, "'")
+			i += len(tag) + n + len(tag)
+
+		case isWordStart(c):
+			n := 1
+			for n < len(rest) && (isWordStart(rest[n]) || isDigit(rest[n]) || rest[n] == '$') {
+				n++
+			}
+			tokens = append(tokens, strings.ToUpper(rest[:n]))
+			i += n
+
+		default:
+			tokens = append(tokens, string(rune(c)))
+			i++
+		}
+	}
+	return tokens, nil
+}
+
+// isLineComment reports whether s starts a line comment. MySQL needs whitespace
+// after "--"; without it, "--" is a double minus.
+func isLineComment(s string, mysqlLike bool) bool {
+	if mysqlLike && s[0] == '#' {
+		return true
+	}
+	if !strings.HasPrefix(s, "--") {
+		return false
+	}
+	return !mysqlLike || len(s) == 2 || s[2] <= ' '
+}
+
+// isExecutableComment matches comments whose body the server may run:
+// /*! (MySQL), /*M! (MariaDB) and /*T! (TiDB).
+func isExecutableComment(s string) bool {
+	return strings.HasPrefix(s, "/*!") || strings.HasPrefix(s, "/*M!") || strings.HasPrefix(s, "/*T!")
+}
+
+// blockCommentLen returns the length of the block comment s starts with, or -1.
+func blockCommentLen(s string, nested bool) int {
+	depth := 1
+	for i := 2; i+1 < len(s); {
+		switch {
+		case s[i] == '*' && s[i+1] == '/':
+			i += 2
+			depth--
+			if depth == 0 {
+				return i
+			}
+		case nested && s[i] == '/' && s[i+1] == '*':
+			i += 2
+			depth++
+		default:
+			i++
+		}
+	}
+	return -1
+}
+
+// quotedLen returns the length of the quoted text s starts with, or -1.
+func quotedLen(s string, backslash bool) int {
+	quote := s[0]
+	for i := 1; i < len(s); i++ {
+		switch {
+		case backslash && s[i] == '\\':
+			i++
+		case s[i] != quote:
+		case i+1 < len(s) && s[i+1] == quote:
+			i++
+		default:
+			return i + 1
+		}
+	}
+	return -1
+}
+
+// dollarTag returns the opening $tag$ that s starts with, or "" if there is none.
+func dollarTag(s string) string {
+	for i := 1; i < len(s); i++ {
+		switch {
+		case s[i] == '$':
+			return s[:i+1]
+		case isWordStart(s[i]), i > 1 && isDigit(s[i]):
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+func isSpace(c byte) bool {
+	return c == ' ' || (c >= '\t' && c <= '\r')
+}
+
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+func isWordStart(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80
+}
