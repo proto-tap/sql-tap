@@ -793,12 +793,12 @@ func (m Model) pageScroll(key string) Model {
 
 func (m Model) navigateCursor(key string) Model {
 	switch key {
-	case "up":
+	case "k", "up":
 		if m.cursor > 0 {
 			m.cursor--
 			m.follow = false
 		}
-	case "down":
+	case "j", "down":
 		if len(m.displayRows) > 0 && m.cursor < len(m.displayRows)-1 {
 			m.cursor++
 		}

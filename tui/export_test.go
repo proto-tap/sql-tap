@@ -14,6 +14,17 @@ import (
 	"github.com/proto-tap/sql-tap/proxy"
 )
 
+func NewWithEvents(events []*tapv1.QueryEvent) Model {
+	m := New("")
+	m.events = events
+	return m.rebuild()
+}
+
+func (m Model) Cursor() int         { return m.cursor }
+func (m Model) Following() bool     { return m.follow }
+func (m Model) SearchQuery() string { return m.searchQuery }
+func (m Model) FilterQuery() string { return m.filterQuery }
+
 func makeExportEvent(
 	op proxy.Op, query, normalizedQuery string, args []string,
 	dur time.Duration, startTime time.Time,
