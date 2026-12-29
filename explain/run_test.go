@@ -125,6 +125,26 @@ func checkRun(t *testing.T, db *sql.DB, driver explain.Driver) {
 	}
 	assertItemsKept(t, db)
 
+	for _, query := range []string{
+		"ANALYZE DELETE FROM items",
+		"(ANALYZE) DELETE FROM items",
+		"/* plan */ (VERBOSE, ANALYZE true) DELETE FROM items",
+		"-- plan\nANALYZE DELETE FROM items",
+		"SELECT 1; DELETE FROM items",
+	} {
+		if _, err := client.Run(ctx, explain.Explain, query, nil); !errors.Is(err, explain.ErrNotPlannable) {
+			t.Errorf("EXPLAIN on %q: got %v, want ErrNotPlannable", query, err)
+		}
+		assertItemsKept(t, db)
+	}
+
+	for _, query := range []string{"SELECT id FROM items", "(SELECT id FROM items)", "INSERT INTO items VALUES (3)"} {
+		if _, err := client.Run(ctx, explain.Explain, query, nil); err != nil {
+			t.Errorf("EXPLAIN on %q: %v", query, err)
+		}
+		assertItemsKept(t, db)
+	}
+
 	analyzed, err := client.Run(ctx, explain.Analyze, "SELECT id FROM items WHERE id > 0", nil)
 	if err != nil {
 		t.Fatalf("ANALYZE on SELECT: %v", err)

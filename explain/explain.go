@@ -76,7 +76,8 @@ func NewClient(db *sql.DB, driver Driver) *Client {
 
 // Run executes EXPLAIN or EXPLAIN ANALYZE for the given query with optional args.
 // EXPLAIN ANALYZE runs the query, so it is refused with ErrNotReadOnly unless the
-// query is clearly read-only.
+// query is clearly read-only. Plain EXPLAIN refuses, with ErrNotPlannable, a query
+// that would turn it into EXPLAIN ANALYZE or add a second statement.
 func (c *Client) Run(ctx context.Context, mode Mode, query string, args []string) (*Result, error) {
 	anyArgs := buildAnyArgs(query, args)
 
@@ -91,6 +92,9 @@ func (c *Client) Run(ctx context.Context, mode Mode, query string, args []string
 			return nil, err
 		}
 		return c.analyze(ctx, q, anyArgs)
+	}
+	if err := checkPlannable(c.driver, q); err != nil {
+		return nil, err
 	}
 	return fetchPlan(ctx, c.db, mode.prefix(c.driver)+q, anyArgs)
 }

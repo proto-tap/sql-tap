@@ -3,11 +3,15 @@ package explain
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 // ErrNotReadOnly reports that EXPLAIN ANALYZE was refused before reaching the database.
 var ErrNotReadOnly = errors.New("EXPLAIN ANALYZE refused")
+
+// ErrNotPlannable reports that plain EXPLAIN was refused before reaching the database.
+var ErrNotPlannable = errors.New("EXPLAIN refused")
 
 func refuse(reason string) error {
 	return fmt.Errorf(
@@ -21,26 +25,13 @@ func refuse(reason string) error {
 // statement that is clearly read-only. It errs on the side of refusing: an unquoted
 // column named "update" is enough.
 func checkReadOnly(driver Driver, query string) error {
-	tokens, err := tokenize(driver, query)
+	tokens, err := singleStatement(driver, query)
 	if err != nil {
 		return refuse(err.Error())
 	}
 
-	for len(tokens) > 0 && tokens[len(tokens)-1] == ";" {
-		tokens = tokens[:len(tokens)-1]
-	}
-
-	first := ""
-	for _, tok := range tokens {
-		if tok != "(" {
-			first = tok
-			break
-		}
-	}
-	switch first {
+	switch first := firstWord(tokens); first {
 	case "SELECT", "WITH", "TABLE", "VALUES":
-	case "":
-		return refuse("no statement found")
 	default:
 		return refuse("starts with " + first)
 	}
@@ -51,8 +42,6 @@ func checkReadOnly(driver Driver, query string) error {
 			next = tokens[i+1]
 		}
 		switch tok {
-		case ";":
-			return refuse("multiple statements")
 		case "INSERT", "UPDATE", "DELETE", "MERGE", "INTO":
 			return refuse("contains " + tok)
 		case "FOR":
@@ -67,6 +56,58 @@ func checkReadOnly(driver Driver, query string) error {
 		}
 	}
 	return nil
+}
+
+// checkPlannable returns an error wrapping ErrNotPlannable unless query is a single
+// statement that EXPLAIN only plans. The first word matters because the server reads
+// what follows EXPLAIN as options: "ANALYZE DELETE ..." and "(ANALYZE) DELETE ..."
+// would run the statement.
+func checkPlannable(driver Driver, query string) error {
+	tokens, err := singleStatement(driver, query)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrNotPlannable, err)
+	}
+
+	switch first := firstWord(tokens); first {
+	case "SELECT", "WITH", "TABLE", "VALUES",
+		"INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE",
+		"CREATE", "DECLARE", "REFRESH":
+		return nil
+	default:
+		return fmt.Errorf(
+			"%w: starts with %s. Enter the statement alone, without EXPLAIN or its options",
+			ErrNotPlannable, first,
+		)
+	}
+}
+
+// singleStatement returns the tokens of query without trailing semicolons, or an
+// error if it does not hold exactly one statement.
+func singleStatement(driver Driver, query string) ([]string, error) {
+	tokens, err := tokenize(driver, query)
+	if err != nil {
+		return nil, err
+	}
+	for len(tokens) > 0 && tokens[len(tokens)-1] == ";" {
+		tokens = tokens[:len(tokens)-1]
+	}
+	if firstWord(tokens) == "" {
+		return nil, errors.New("no statement found")
+	}
+	if slices.Contains(tokens, ";") {
+		return nil, errors.New("multiple statements")
+	}
+	return tokens, nil
+}
+
+// firstWord returns the first token that is not an opening parenthesis, or "".
+func firstWord(tokens []string) string {
+	for _, tok := range tokens {
+		if tok != "(" {
+			return tok
+		}
+	}
+	return ""
 }
 
 // tokenize splits query into uppercased unquoted words and single punctuation bytes.
