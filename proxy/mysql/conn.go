@@ -200,6 +200,9 @@ func readLenEncInt(data []byte, offset int) (uint64, int) {
 //	+18 cap_flags_upper  (2 bytes)
 func clearCapabilityBits(pkt []byte, bits uint32) {
 	payload := pkt[4:]
+	if len(payload) == 0 {
+		return
+	}
 	// Find end of NUL-terminated server version string starting at offset 1.
 	nulIdx := bytes.IndexByte(payload[1:], 0x00)
 	if nulIdx < 0 {

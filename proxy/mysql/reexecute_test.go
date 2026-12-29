@@ -100,7 +100,8 @@ type wireClient struct {
 	numParams int
 }
 
-func newWireClient(t *testing.T, numParams uint8) wireClient {
+// dialThroughProxy connects to a server running serve through a new proxy.
+func dialThroughProxy(t *testing.T, serve func(net.Conn) error) (net.Conn, <-chan proxy.Event) {
 	t.Helper()
 
 	var lc net.ListenConfig
@@ -117,7 +118,7 @@ func newWireClient(t *testing.T, numParams uint8) wireClient {
 			}
 			go func() {
 				defer func() { _ = conn.Close() }()
-				_ = serveFakeMySQL(conn, numParams)
+				_ = serve(conn)
 			}()
 		}
 	}()
@@ -133,8 +134,15 @@ func newWireClient(t *testing.T, numParams uint8) wireClient {
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatalf("set deadline: %v", err)
 	}
+	return conn, p.Events()
+}
 
-	c := wireClient{conn: conn, events: p.Events(), numParams: int(numParams)}
+func newWireClient(t *testing.T, numParams uint8) wireClient {
+	t.Helper()
+	conn, events := dialThroughProxy(t, func(conn net.Conn) error {
+		return serveFakeMySQL(conn, numParams)
+	})
+	c := wireClient{conn: conn, events: events, numParams: int(numParams)}
 	c.read(t)
 	c.write(t, 1, make([]byte, 32))
 	c.read(t)
