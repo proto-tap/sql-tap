@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/proto-tap/sql-tap/broker"
@@ -38,10 +42,10 @@ func New(b *broker.Broker, explainClient *explain.Client) *Server {
 	sub, _ := fs.Sub(staticFS, "static")
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))
 	mux.HandleFunc("GET /api/events", s.handleSSE)
-	mux.HandleFunc("POST /api/explain", s.handleExplain)
+	mux.Handle("POST /api/explain", requireSameOriginJSON(http.HandlerFunc(s.handleExplain)))
 
 	s.httpServer = &http.Server{
-		Handler:           mux,
+		Handler:           requireLocalHost(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	return s
@@ -66,6 +70,45 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // Handler returns the HTTP handler for testing.
 func (s *Server) Handler() http.Handler {
 	return s.httpServer.Handler
+}
+
+// requireLocalHost blocks DNS rebinding, which needs a DNS name the attacker
+// controls. IP addresses and localhost names cannot be rebound.
+func requireLocalHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLocalHost(r.Host) {
+			http.Error(w, "host not allowed: open the web UI via localhost or an IP address", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isLocalHost(hostport string) bool {
+	host := strings.ToLower((&url.URL{Host: hostport}).Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	_, err := netip.ParseAddr(host)
+	return err == nil
+}
+
+func requireSameOriginJSON(next http.Handler) http.Handler {
+	protection := http.NewCrossOriginProtection()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := protection.Check(r); err != nil {
+			writeJSON(w, http.StatusForbidden, &explainResponse{Error: err.Error()})
+			return
+		}
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			writeJSON(w, http.StatusUnsupportedMediaType, &explainResponse{
+				Error: "Content-Type must be application/json",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 type eventJSON struct {
@@ -112,7 +155,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	flusher.Flush() // send headers immediately
 
 	sub := s.broker.Subscribe()

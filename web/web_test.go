@@ -60,6 +60,9 @@ func TestSSE_ReceivesEvents(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
 		t.Fatalf("got Content-Type %q, want text/event-stream", ct)
 	}
+	if origin := resp.Header.Get("Access-Control-Allow-Origin"); origin != "" {
+		t.Fatalf("got Access-Control-Allow-Origin %q, want none", origin)
+	}
 
 	// Wait for subscription to be registered.
 	time.Sleep(50 * time.Millisecond)
@@ -165,5 +168,118 @@ func TestExplain_NotConfigured(t *testing.T) {
 	}
 	if !strings.Contains(result.Error, "not configured") {
 		t.Fatalf("got error %q, want contains 'not configured'", result.Error)
+	}
+}
+
+func TestExplain_RequestChecks(t *testing.T) {
+	t.Parallel()
+
+	// Without an EXPLAIN client, a request that passes the checks gets 503.
+	tests := []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{
+			name:    "same origin",
+			headers: map[string]string{"Content-Type": "application/json", "Sec-Fetch-Site": "same-origin"},
+			want:    http.StatusServiceUnavailable,
+		},
+		{
+			name:    "same origin without fetch metadata",
+			headers: map[string]string{"Content-Type": "application/json", "Origin": "http://localhost:8080"},
+			want:    http.StatusServiceUnavailable,
+		},
+		{
+			name:    "JSON with charset",
+			headers: map[string]string{"Content-Type": "application/json; charset=utf-8"},
+			want:    http.StatusServiceUnavailable,
+		},
+		{
+			name:    "cross site",
+			headers: map[string]string{"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "another port on localhost",
+			headers: map[string]string{"Content-Type": "application/json", "Sec-Fetch-Site": "same-site"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "cross origin without fetch metadata",
+			headers: map[string]string{"Content-Type": "application/json", "Origin": "https://evil.example"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "opaque origin",
+			headers: map[string]string{"Content-Type": "application/json", "Origin": "null"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "plain text",
+			headers: map[string]string{"Content-Type": "text/plain"},
+			want:    http.StatusUnsupportedMediaType,
+		},
+		{
+			name: "no content type",
+			want: http.StatusUnsupportedMediaType,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := strings.NewReader(`{"query":"DELETE FROM users","analyze":true}`)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://localhost:8080/api/explain", body)
+			for k, v := range tt.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			web.New(broker.New(8), nil).Handler().ServeHTTP(rec, req)
+
+			if rec.Code != tt.want {
+				t.Fatalf("got status %d, want %d", rec.Code, tt.want)
+			}
+		})
+	}
+}
+
+func TestHostCheck(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		host string
+		want int
+	}{
+		{"localhost", http.StatusOK},
+		{"localhost:8080", http.StatusOK},
+		{"LOCALHOST:8080", http.StatusOK},
+		{"app.localhost:8080", http.StatusOK},
+		{"127.0.0.1:8080", http.StatusOK},
+		{"192.168.1.10:8080", http.StatusOK},
+		{"[::1]", http.StatusOK},
+		{"[::1]:8080", http.StatusOK},
+		{"", http.StatusForbidden},
+		{"evil.example", http.StatusForbidden},
+		{"evil.example:8080", http.StatusForbidden},
+		{"localhost.evil.example:8080", http.StatusForbidden},
+		{"127.0.0.1.evil.example:8080", http.StatusForbidden},
+		{"notlocalhost:8080", http.StatusForbidden},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.host, func(t *testing.T) {
+			t.Parallel()
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+			req.Host = tt.host
+			rec := httptest.NewRecorder()
+			web.New(broker.New(8), nil).Handler().ServeHTTP(rec, req)
+
+			if rec.Code != tt.want {
+				t.Fatalf("got status %d, want %d", rec.Code, tt.want)
+			}
+		})
 	}
 }
