@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/proto-tap/sql-tap/proxy"
 	pgproxy "github.com/proto-tap/sql-tap/proxy/postgres"
 )
 
@@ -119,6 +120,220 @@ func TestParameterDescriptionFlow(t *testing.T) {
 			t.Errorf("arg = %q, want RFC3339 parseable string", args[0])
 		}
 	})
+}
+
+func TestDetectTx(t *testing.T) {
+	t.Parallel()
+
+	const openTx = "open-tx"
+
+	// Postgres accepts two spellings for each transaction boundary. All of them
+	// have to open or close a group, or the timeline groups the wrong statements.
+	tests := []struct {
+		name       string
+		open       bool // a transaction is already open when query runs
+		query      string
+		wantOp     proxy.Op
+		wantOpen   bool // a transaction is open after query
+		wantSameTx bool // result TxID is the transaction that was already open
+	}{
+		{name: "END commits", open: true, query: "END", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "END WORK commits", open: true, query: "END WORK", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "END TRANSACTION commits", open: true, query: "END TRANSACTION", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "END with semicolon", open: true, query: "END;", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "END WORK with semicolon", open: true, query: "END WORK;", wantOp: proxy.OpCommit, wantSameTx: true},
+		{
+			name:       "END TRANSACTION with semicolon",
+			open:       true,
+			query:      "END TRANSACTION;",
+			wantOp:     proxy.OpCommit,
+			wantSameTx: true,
+		},
+		{name: "lowercase end", open: true, query: "end", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "mixed case end transaction", open: true, query: "End Transaction;", wantOp: proxy.OpCommit, wantSameTx: true},
+		{name: "START TRANSACTION opens", query: "START TRANSACTION", wantOp: proxy.OpBegin, wantOpen: true},
+		{
+			name:     "START TRANSACTION with isolation level opens",
+			query:    "START TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+			wantOp:   proxy.OpBegin,
+			wantOpen: true,
+		},
+		{name: "ABORT rolls back", open: true, query: "ABORT", wantOp: proxy.OpRollback, wantSameTx: true},
+		{name: "lowercase abort with semicolon", open: true, query: "abort;", wantOp: proxy.OpRollback, wantSameTx: true},
+		{name: "ROLLBACK rolls back", open: true, query: "ROLLBACK", wantOp: proxy.OpRollback, wantSameTx: true},
+		{
+			name:       "ROLLBACK TO SAVEPOINT keeps the transaction open",
+			open:       true,
+			query:      "ROLLBACK TO SAVEPOINT sp1",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{
+			name:       "ROLLBACK TO keeps the transaction open",
+			open:       true,
+			query:      "ROLLBACK TO sp1",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{
+			name:       "lowercase rollback to savepoint keeps the transaction open",
+			open:       true,
+			query:      "rollback to savepoint sp1;",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{
+			name:       "ROLLBACK WORK TO SAVEPOINT keeps the transaction open",
+			open:       true,
+			query:      "ROLLBACK WORK TO SAVEPOINT sp1",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{
+			name:       "ROLLBACK TRANSACTION TO SAVEPOINT keeps the transaction open",
+			open:       true,
+			query:      "ROLLBACK TRANSACTION TO SAVEPOINT sp1",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{
+			name:       "lowercase rollback work to keeps the transaction open",
+			open:       true,
+			query:      "rollback work to sp1",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{name: "ROLLBACK WORK rolls back", open: true, query: "ROLLBACK WORK", wantOp: proxy.OpRollback, wantSameTx: true},
+		{
+			name:       "ABORT TRANSACTION rolls back",
+			open:       true,
+			query:      "ABORT TRANSACTION;",
+			wantOp:     proxy.OpRollback,
+			wantSameTx: true,
+		},
+		// gram.y gives ABORT only `ABORT_P opt_transaction`; there is no ABORT ... TO
+		// production, so these are syntax errors: the server rejects them and leaves
+		// the transaction open in the aborted state. They are pinned as keeping the
+		// transaction open, which is what the server does, so nobody routes them back
+		// through the generic ABORT branch or "restores" a savepoint form.
+		{
+			name:       "ABORT TO SAVEPOINT is a syntax error and leaves the transaction open",
+			open:       true,
+			query:      "ABORT TO SAVEPOINT sp1",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{
+			name:       "ABORT WORK TO is a syntax error and leaves the transaction open",
+			open:       true,
+			query:      "ABORT WORK TO sp1",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{
+			name:       "ABORT TRANSACTION TO is a syntax error and leaves the transaction open",
+			open:       true,
+			query:      "ABORT TRANSACTION TO sp1;",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{
+			name:       "ROLLBACK PREPARED is a full rollback",
+			open:       true,
+			query:      "ROLLBACK PREPARED 'gid'",
+			wantOp:     proxy.OpRollback,
+			wantSameTx: true,
+		},
+		// Invalid: PostgreSQL requires a savepoint name after TO. The statement is invalid,
+		// and keeping the transaction open is the closer of the two available answers.
+		{
+			name:       "ROLLBACK TO with no savepoint name",
+			open:       true,
+			query:      "ROLLBACK TO",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		// Invalid for the same reason; pinned so it agrees with the form above instead of
+		// landing on the opposite side of the semicolon.
+		{
+			name:       "ROLLBACK TO with no savepoint name and a semicolon agrees",
+			open:       true,
+			query:      "ROLLBACK TO;",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		// Invalid: the statement is invalid, and keeping the transaction open is the closer
+		// of the two available answers.
+		{
+			name:       "ROLLBACK WORK TO with no savepoint name",
+			open:       true,
+			query:      "ROLLBACK WORK TO",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{name: "COMMIT with no open transaction", query: "COMMIT", wantOp: proxy.OpCommit},
+		{
+			name:       "end inside a statement is not a boundary",
+			open:       true,
+			query:      "SELECT 'the end'",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+		{
+			name:       "identifier starting with end is not a boundary",
+			open:       true,
+			query:      "SELECT * FROM end_points",
+			wantOp:     proxy.OpQuery,
+			wantOpen:   true,
+			wantSameTx: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tc := pgproxy.NewTestConn()
+			if tt.open {
+				tc.SetActiveTx(openTx)
+			}
+
+			txID, op, active := tc.DetectTx(tt.query, proxy.OpQuery)
+
+			if op != tt.wantOp {
+				t.Errorf("op = %v, want %v", op, tt.wantOp)
+			}
+			if tt.wantOpen {
+				if active == "" {
+					t.Error("activeTxID is empty, want an open transaction")
+				}
+				if txID != active {
+					t.Errorf("txID = %q, want the open transaction %q", txID, active)
+				}
+			} else if active != "" {
+				t.Errorf("activeTxID = %q, want empty", active)
+			}
+			if tt.wantSameTx && txID != openTx {
+				t.Errorf("txID = %q, want the open transaction %q", txID, openTx)
+			}
+			if !tt.wantSameTx && !tt.wantOpen && txID != "" {
+				t.Errorf("txID = %q, want empty", txID)
+			}
+		})
+	}
 }
 
 func TestDecodeBinaryParam(t *testing.T) {

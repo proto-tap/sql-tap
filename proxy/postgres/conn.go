@@ -514,19 +514,78 @@ type txDetectResult struct {
 func (c *conn) detectTx(query string, defaultOp proxy.Op) txDetectResult {
 	upper := strings.ToUpper(strings.TrimSpace(query))
 	switch {
-	case strings.HasPrefix(upper, "BEGIN"):
+	case strings.HasPrefix(upper, "BEGIN"), strings.HasPrefix(upper, "START TRANSACTION"):
 		c.activeTxID = uuid.New().String()
 		return txDetectResult{txID: c.activeTxID, op: proxy.OpBegin}
 	case strings.HasPrefix(upper, "COMMIT"):
 		prev := c.activeTxID
 		c.activeTxID = ""
 		return txDetectResult{txID: prev, op: proxy.OpCommit}
-	case strings.HasPrefix(upper, "ROLLBACK"):
+	case isEndStatement(upper):
+		prev := c.activeTxID
+		c.activeTxID = ""
+		return txDetectResult{txID: prev, op: proxy.OpCommit}
+	case isRollbackToSavepoint(upper), isAbortToSavepoint(upper):
+		// ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] undoes work inside the
+		// transaction; the transaction itself stays open. ABORT has no ... TO form
+		// (gram.y: ABORT_P opt_transaction), so ABORT ... TO is a syntax error: the
+		// server rejects it and leaves the transaction open in the aborted state, so
+		// it records no boundary either rather than clearing a transaction the server
+		// still holds.
+		return txDetectResult{txID: c.activeTxID, op: defaultOp}
+	case strings.HasPrefix(upper, "ROLLBACK"), strings.HasPrefix(upper, "ABORT"):
 		prev := c.activeTxID
 		c.activeTxID = ""
 		return txDetectResult{txID: prev, op: proxy.OpRollback}
 	}
 	return txDetectResult{txID: c.activeTxID, op: defaultOp}
+}
+
+// isRollbackToSavepoint reports whether upper is ROLLBACK [WORK | TRANSACTION] TO,
+// the statement that undoes work inside a transaction without ending it.
+func isRollbackToSavepoint(upper string) bool {
+	return isToForm(upper, "ROLLBACK")
+}
+
+// isAbortToSavepoint reports whether upper is ABORT [WORK | TRANSACTION] TO.
+//
+// ABORT is a spelling of ROLLBACK, but PostgreSQL's grammar (gram.y, TransactionStmt)
+// has `ROLLBACK opt_transaction TO [SAVEPOINT] name` and `ABORT_P opt_transaction`,
+// with no ABORT ... TO production at all. The statement is a syntax error, the server
+// rejects it, and the transaction stays open in the aborted state, so it ends nothing.
+// It is classified here, with the invalid ROLLBACK TO forms, rather than left to the
+// generic ABORT branch, which would clear a transaction the server still holds.
+func isAbortToSavepoint(upper string) bool {
+	return isToForm(upper, "ABORT")
+}
+
+// isToForm reports whether upper is verb [WORK | TRANSACTION] TO, whatever follows.
+//
+// The words are split rather than prefix-matched so a newline or a tab between them
+// does not defeat it, and a trailing semicolon is dropped first so `ROLLBACK TO;`
+// and `ROLLBACK TO` - both invalid, neither worth distinguishing - are classified
+// the same way instead of landing on opposite sides.
+func isToForm(upper, verb string) bool {
+	words := strings.Fields(strings.TrimSuffix(strings.TrimSpace(upper), ";"))
+	if len(words) < 2 || words[0] != verb {
+		return false
+	}
+	next := 1
+	if words[next] == "WORK" || words[next] == "TRANSACTION" {
+		next++
+	}
+	return next < len(words) && words[next] == "TO"
+}
+
+// isEndStatement reports whether upper is the END form of COMMIT: END, END WORK
+// or END TRANSACTION, optionally followed by a semicolon. It matches the whole
+// statement rather than a prefix.
+func isEndStatement(upper string) bool {
+	switch strings.TrimSpace(strings.TrimSuffix(upper, ";")) {
+	case "END", "END WORK", "END TRANSACTION":
+		return true
+	}
+	return false
 }
 
 func (c *conn) emitEvent(ev proxy.Event) {

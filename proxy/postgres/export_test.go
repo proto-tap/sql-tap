@@ -58,3 +58,12 @@ func (tc *TestConn) HandleReadyForQuery() {
 func (tc *TestConn) LastBindArgs() []string {
 	return tc.c.lastBindArgs
 }
+
+// SetActiveTx seeds the connection's transaction state.
+func (tc *TestConn) SetActiveTx(id string) { tc.c.activeTxID = id }
+
+// DetectTx runs detectTx and returns its result plus the resulting state.
+func (tc *TestConn) DetectTx(query string, defaultOp proxy.Op) (txID string, op proxy.Op, activeTxID string) {
+	r := tc.c.detectTx(query, defaultOp)
+	return r.txID, r.op, tc.c.activeTxID
+}
