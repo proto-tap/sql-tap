@@ -7,10 +7,10 @@ import (
 	"strings"
 )
 
-// ErrNotReadOnly reports that EXPLAIN ANALYZE was refused before reaching the database.
+// ErrNotReadOnly reports that EXPLAIN ANALYZE was refused without sending the query.
 var ErrNotReadOnly = errors.New("EXPLAIN ANALYZE refused")
 
-// ErrNotPlannable reports that plain EXPLAIN was refused before reaching the database.
+// ErrNotPlannable reports that plain EXPLAIN was refused without sending the query.
 var ErrNotPlannable = errors.New("EXPLAIN refused")
 
 func refuse(reason string) error {
@@ -24,8 +24,8 @@ func refuse(reason string) error {
 // checkReadOnly returns an error wrapping ErrNotReadOnly unless query is a single
 // statement that is clearly read-only. It errs on the side of refusing: an unquoted
 // column named "update" is enough.
-func checkReadOnly(driver Driver, query string) error {
-	tokens, err := singleStatement(driver, query)
+func checkReadOnly(driver Driver, sqlMode, query string) error {
+	tokens, err := singleStatement(driver, sqlMode, query)
 	if err != nil {
 		return refuse(err.Error())
 	}
@@ -62,8 +62,8 @@ func checkReadOnly(driver Driver, query string) error {
 // statement that EXPLAIN only plans. The first word matters because the server reads
 // what follows EXPLAIN as options: "ANALYZE DELETE ..." and "(ANALYZE) DELETE ..."
 // would run the statement.
-func checkPlannable(driver Driver, query string) error {
-	tokens, err := singleStatement(driver, query)
+func checkPlannable(driver Driver, sqlMode, query string) error {
+	tokens, err := singleStatement(driver, sqlMode, query)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrNotPlannable, err)
 	}
@@ -83,8 +83,8 @@ func checkPlannable(driver Driver, query string) error {
 
 // singleStatement returns the tokens of query without trailing semicolons, or an
 // error if it does not hold exactly one statement.
-func singleStatement(driver Driver, query string) ([]string, error) {
-	tokens, err := tokenize(driver, query)
+func singleStatement(driver Driver, sqlMode, query string) ([]string, error) {
+	tokens, err := tokenize(driver, sqlMode, query)
 	if err != nil {
 		return nil, err
 	}
@@ -112,8 +112,8 @@ func firstWord(tokens []string) string {
 
 // tokenize splits query into uppercased unquoted words and single punctuation bytes.
 // Comments are dropped and quoted text becomes a "'" token, so neither can be
-// mistaken for a keyword.
-func tokenize(driver Driver, query string) ([]string, error) {
+// mistaken for a keyword. sqlMode is the session's sql_mode on MySQL and TiDB.
+func tokenize(driver Driver, sqlMode, query string) ([]string, error) {
 	mysqlLike := driver == MySQL || driver == TiDB
 
 	var tokens []string
@@ -147,12 +147,16 @@ func tokenize(driver Driver, query string) ([]string, error) {
 			i += n
 
 		case c == '\'', c == '"', c == '`' && mysqlLike:
-			backslash := mysqlLike && c != '`'
-			if !mysqlLike && c == '\'' {
+			var n int
+			switch {
+			case mysqlLike:
+				n = quotedLen(rest, mysqlEscapes(driver, sqlMode, c))
+			case c == '\'' && endsWithE(query[:i], tokens):
 				// E'...' is the only PostgreSQL literal with backslash escapes.
-				backslash = i > 0 && (query[i-1] == 'e' || query[i-1] == 'E') && tokens[len(tokens)-1] == "E"
+				n = escapeStringLen(rest)
+			default:
+				n = quotedLen(rest, false)
 			}
-			n := quotedLen(rest, backslash)
 			if n < 0 {
 				return nil, errors.New("unterminated quote")
 			}
@@ -187,6 +191,23 @@ func tokenize(driver Driver, query string) ([]string, error) {
 		}
 	}
 	return tokens, nil
+}
+
+// mysqlEscapes reports whether MySQL or TiDB treats a backslash as an escape in text
+// quoted with quote.
+func mysqlEscapes(driver Driver, sqlMode string, quote byte) bool {
+	modes := strings.Split(sqlMode, ",")
+	if quote == '`' || slices.Contains(modes, "NO_BACKSLASH_ESCAPES") {
+		return false
+	}
+	// ANSI_QUOTES makes "..." an identifier. MySQL then reads backslashes in it
+	// literally, while TiDB still treats them as escapes.
+	return quote == '\'' || driver == TiDB || !slices.Contains(modes, "ANSI_QUOTES")
+}
+
+// endsWithE reports whether query, already split into tokens, ends with the word E.
+func endsWithE(query string, tokens []string) bool {
+	return (strings.HasSuffix(query, "E") || strings.HasSuffix(query, "e")) && tokens[len(tokens)-1] == "E"
 }
 
 // isLineComment reports whether s starts a line comment. MySQL needs whitespace
@@ -240,6 +261,51 @@ func quotedLen(s string, backslash bool) int {
 			i++
 		default:
 			return i + 1
+		}
+	}
+	return -1
+}
+
+// escapeStringLen returns the length of the PostgreSQL E'...' string whose opening
+// quote s starts with, or -1. The escapes also apply to the fragments that continue it.
+func escapeStringLen(s string) int {
+	end := 0
+	for {
+		n := quotedLen(s[end:], true)
+		if n < 0 {
+			return -1
+		}
+		end += n
+		gap := continuationGap(s[end:])
+		if gap < 0 {
+			return end
+		}
+		end += gap
+	}
+}
+
+// continuationGap returns the distance from the end of a PostgreSQL string to the
+// quote that continues it, or -1. Only whitespace and line comments may lie between
+// them, with at least one newline.
+func continuationGap(s string) int {
+	newline := false
+	for i := 0; i < len(s); {
+		switch {
+		case s[i] == '\n' || s[i] == '\r':
+			newline = true
+			i++
+		case isSpace(s[i]):
+			i++
+		case strings.HasPrefix(s[i:], "--"):
+			n := strings.IndexAny(s[i:], "\n\r")
+			if n < 0 {
+				return -1
+			}
+			i += n
+		case s[i] == '\'' && newline:
+			return i
+		default:
+			return -1
 		}
 	}
 	return -1
