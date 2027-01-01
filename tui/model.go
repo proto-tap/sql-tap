@@ -409,7 +409,7 @@ func (m Model) rebuildDisplayRows() ([]displayRow, map[string]lipgloss.Color) {
 		txID := ev.GetTxId()
 
 		switch {
-		case txID != "" && proxy.Op(ev.GetOp()) == proxy.OpBegin && !seenTx[txID]:
+		case txID != "" && !seenTx[txID]:
 			seenTx[txID] = true
 			colorMap[txID] = txColors[txCount%len(txColors)]
 			txCount++
